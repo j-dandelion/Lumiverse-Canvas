@@ -52,7 +52,16 @@ In taskbar mode the mirror highlight, header title, and toggle-close decision ar
 
 When a container move (`requestTabLocation ok via=bridge`) remounts the host's drawer content area, the host re-resolves its **panel content** to the first remaining tab while `tabBtnActive` stays on the real active — the main-mirror then shows another tab's content with the wrong header ("content changed to Loom"). The observed world has no panel-content signal, so reconcile can't detect it.
 
-**Rule:** after a move to secondary, reassert the CURRENT model primary through `navigateHostTab` (some foldered host anchors are `aria-hidden` and have no click handler), then call `onMainMirrorTabActivated(title, { open: false })`. Organization commits (`draft.organization` in `commitDraftToOwnedModel`) must use that same tail. `host.activate` plus `commandDrawerOpen` is not a substitute: the already-open shell parks once and misses the later node. Do not `host.activate` the primary again after the tail — a second host click can toggle the selection. The park is immediate, next frame, and again at 100/500/1500 ms if the live host `panelContent` node changed. Those follow-ups do not navigate and do not open the drawer. A newer model primary, or a torn-down instance, aborts them. Never adopt the host's stale `tabBtnActive` over the model selection. For live diagnosis, the move path supplies a `diagnosticTag`: debug logs record the navigation result and main/host selection plus the queried, cached, and parked content DOM on those same ticks. These snapshots are read-only.
+Live-verified 2026-11-01: moving the active main tab (Spindle) to the second drawer left the parked `panelContent` empty. Canvas selected Council and `button.click()` returned, but host `drawerTab` stayed `profile` and `tabBtnActive` stayed on Profile for 1.5s. The parked node was already in the shell, so a later re-park had nothing new to attach. A mirror click on the already-selected neighbor only closed the drawer; reopen showed the content.
+
+**Rule:**
+
+- After a move to secondary, reassert the CURRENT model primary through `navigateHostTab`. Foldered `aria-hidden` anchors have no click handler and go through `openDrawer`.
+- A visible `button.click()` that leaves host `drawerTab` unchanged is a no-op, not success. Fall through to `setDrawerTab`. Never use `openDrawer` for that fallback — it forces the host drawer open and can reopen a persisted-closed shell.
+- Then call `onMainMirrorTabActivated(title, { open: false })`. Park immediately, on the next frame, and at 100/500/1500 ms if the live host `panelContent` node changed. Those follow-ups do not navigate and do not open the drawer. A newer model primary, or a torn-down instance, aborts them.
+- Organization commits (`draft.organization` in `commitDraftToOwnedModel`) must use that same tail. Strip drag is disabled while folders are on, so `host.activate` plus `commandDrawerOpen` is not a substitute. Do not `host.activate` the primary again after the tail — a second host click can toggle the selection.
+- Never adopt the host's stale `tabBtnActive` over the model selection.
+- For live diagnosis, the move path supplies a `diagnosticTag`. Debug logs record the navigation result and main/host selection plus the queried, cached, and parked content DOM on those same ticks. These snapshots are read-only. A `navigationResult: true` with `drawerTab` still on the previous tab means the click did not stick.
 
 ## 7. Boot restore placement: the open path's loop is not enough
 

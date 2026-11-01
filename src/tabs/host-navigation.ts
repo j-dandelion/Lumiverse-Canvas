@@ -1,4 +1,5 @@
 import { callHostStoreAction, findHostStoreApi } from '../store'
+import { dlog } from '../debug/log'
 import { getHostDrawerSettings } from '../dom/host-settings'
 import { getFiberFromElement } from '../dom/fiber'
 import { getMainSidebar } from '../dom/lumiverse'
@@ -25,14 +26,39 @@ export function leaveNativeFolderBrowser(): void {
 
 let internalNavigation = 0
 
+/** Council view aliases are stored as the council tab. */
+function canonicalHostTabId(id: string): string {
+  return id === 'ooc' || id === 'feedback' ? 'council' : id
+}
+
+function hostDrawerTab(): string | null {
+  const tab = findHostStoreApi()?.getState?.()?.drawerTab
+  return typeof tab === 'string' && tab ? tab : null
+}
+
+function hostHasTab(id: string): boolean {
+  const tab = hostDrawerTab()
+  return tab != null && canonicalHostTabId(tab) === canonicalHostTabId(id)
+}
+
 export function navigateHostTab(id: string, suppliedButton?: HTMLElement | null): boolean {
   internalNavigation++
   try {
-  leaveNativeFolderBrowser()
-  const button = suppliedButton ?? findMainTabButton(id) as HTMLElement | null
-  // Ordinary buttons keep their host handler (including native side effects).
-  if (button && button.getAttribute('aria-hidden') !== 'true') { button.click(); return true }
-  return callHostStoreAction('openDrawer', id)
+    leaveNativeFolderBrowser()
+    const button = suppliedButton ?? findMainTabButton(id) as HTMLElement | null
+    // Ordinary buttons keep their host handler (including native side effects).
+    // A visible click is not proof of selection: while Canvas owns the surface
+    // the host onClick can no-op and leave drawerTab on the previous tab.
+    const visible = !!button && button.getAttribute('aria-hidden') !== 'true'
+    if (visible) button.click()
+    if (hostHasTab(id)) return true
+    if (visible) {
+      dlog(`[tabmove] host click did not select ${id} (drawerTab=${hostDrawerTab() ?? 'none'}); setDrawerTab`)
+      // Do not openDrawer: that forces the host drawer open and can reopen
+      // a persisted-closed shell. setDrawerTab only changes the rendered tab.
+      return callHostStoreAction('setDrawerTab', id)
+    }
+    return callHostStoreAction('openDrawer', id)
   } finally { internalNavigation-- }
 }
 

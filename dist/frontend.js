@@ -6141,14 +6141,30 @@ function leaveNativeFolderBrowser() {
     fiber = fiber.return;
   }
 }
+function canonicalHostTabId(id) {
+  return id === "ooc" || id === "feedback" ? "council" : id;
+}
+function hostDrawerTab() {
+  const tab = findHostStoreApi()?.getState?.()?.drawerTab;
+  return typeof tab === "string" && tab ? tab : null;
+}
+function hostHasTab(id) {
+  const tab = hostDrawerTab();
+  return tab != null && canonicalHostTabId(tab) === canonicalHostTabId(id);
+}
 function navigateHostTab(id, suppliedButton) {
   internalNavigation++;
   try {
     leaveNativeFolderBrowser();
     const button = suppliedButton ?? findMainTabButton(id);
-    if (button && button.getAttribute("aria-hidden") !== "true") {
+    const visible = !!button && button.getAttribute("aria-hidden") !== "true";
+    if (visible)
       button.click();
+    if (hostHasTab(id))
       return true;
+    if (visible) {
+      dlog(`[tabmove] host click did not select ${id} (drawerTab=${hostDrawerTab() ?? "none"}); setDrawerTab`);
+      return callHostStoreAction("setDrawerTab", id);
     }
     return callHostStoreAction("openDrawer", id);
   } finally {
@@ -6194,6 +6210,7 @@ function observeExplicitHostNavigation() {
 var internalNavigation = 0;
 var init_host_navigation = __esm(() => {
   init_store();
+  init_log();
   init_host_settings();
   init_fiber();
   init_dispatch();
