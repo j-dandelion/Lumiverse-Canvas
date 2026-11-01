@@ -37,6 +37,7 @@ import {
 import { getActiveSecondaryTabId, getTabAssignments, setActiveSecondaryTabId, getTabSidebar } from '../tabs/assignment'
 import { getModel, getHost } from '../recon/dispatch'
 import { showAssignmentMenu } from './tab-context-menu'
+import { bindHostDrawerTabWarmup, preloadHostDrawerTab } from './host-preload'
 import { isTabIdHidden } from '../persist/tab-id-heal'
 import { appendSecondaryTabNode } from './secondary-start-dock'
 import {
@@ -451,7 +452,11 @@ export function addSecondaryTabButton(tab: SecondaryTabDescriptor): void {
     : `display:none;visibility:hidden;opacity:0;height:0;min-height:0;margin-top:0;transition:opacity 0.2s ease, height 0.2s ease, margin 0.2s ease`
   btn.appendChild(labelSpan)
 
+  bindHostDrawerTabWarmup(btn)
   btn.addEventListener('click', () => {
+    // Same-tick backstop for touch and keyboard. Pointerdown on this button
+    // is the head start that keeps DrawerPanelLoading from painting.
+    preloadHostDrawerTab(tab.id)
     if (getModel()?.folderBrowser?.secondary) {
       const key = getHost()?.findKey(tab.id)
       if (key) void import('./folder-ui').then(m => m.launchFolderChild(key, 'secondary'))

@@ -6125,6 +6125,120 @@ var init_mode_transition = __esm(() => {
   _drawerChain = Promise.resolve();
 });
 
+// src/tabs/host-preload.ts
+function cssEscape(value) {
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function")
+    return CSS.escape(value);
+  return value.replace(/(["\\])/g, "\\$1");
+}
+function propsOf(button) {
+  const fiber = getFiberFromElement(button);
+  if (!fiber)
+    return null;
+  const props = fiber.memoizedProps ?? fiber.pendingProps;
+  return props != null && typeof props === "object" ? props : null;
+}
+function relayHostDrawerTabIntent(button, intent) {
+  if (!button)
+    return false;
+  const handler = propsOf(button)?.[PROP[intent]];
+  if (typeof handler !== "function")
+    return false;
+  try {
+    handler({
+      pointerType: "mouse",
+      button: 0,
+      isPrimary: true,
+      target: button,
+      currentTarget: button
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+function idsToTry(tabId) {
+  const ids = tabId === "ooc" || tabId === "feedback" ? [tabId, "council"] : [tabId];
+  const stripped = tabId.replace(/:\d+$/, "");
+  if (stripped !== tabId)
+    ids.push(stripped);
+  return ids;
+}
+function hostButtonsForTab(tabId, preferred) {
+  const out = [];
+  const seen = new Set;
+  const add = (button) => {
+    if (!button || seen.has(button))
+      return;
+    seen.add(button);
+    out.push(button);
+  };
+  add(preferred ?? null);
+  try {
+    const sidebar = getMainSidebar();
+    if (!sidebar || typeof sidebar.querySelectorAll !== "function")
+      return out;
+    for (const id of idsToTry(tabId)) {
+      for (const button of Array.from(sidebar.querySelectorAll(`button[data-tab-id="${cssEscape(id)}"]`)))
+        add(button);
+    }
+  } catch {}
+  return out;
+}
+function warmFirst(tabId, intent, preferred) {
+  if (!tabId)
+    return;
+  try {
+    for (const button of hostButtonsForTab(tabId, preferred)) {
+      if (relayHostDrawerTabIntent(button, intent))
+        return;
+    }
+  } catch {}
+}
+function preloadHostDrawerTab(tabId, preferred) {
+  warmFirst(tabId, "down", preferred);
+}
+function warmHostDrawerTab(tabId, intent, preferred) {
+  warmFirst(tabId, intent, preferred);
+}
+function bindHostDrawerTabWarmup(button, tabIdFor) {
+  if (button.getAttribute(WARMUP_ATTR) === "1")
+    return;
+  button.setAttribute(WARMUP_ATTR, "1");
+  const id = () => tabIdFor?.() || button.getAttribute("data-tab-id") || "";
+  button.addEventListener("pointerenter", (event) => {
+    if (event.pointerType === "touch")
+      return;
+    warmHostDrawerTab(id(), "enter");
+  });
+  button.addEventListener("pointerleave", () => {
+    warmHostDrawerTab(id(), "leave");
+  });
+  button.addEventListener("pointerdown", (event) => {
+    const pe = event;
+    if (pe.pointerType === "touch" || pe.button !== 0 || pe.isPrimary === false)
+      return;
+    warmHostDrawerTab(id(), "down");
+  });
+  button.addEventListener("focus", () => {
+    warmHostDrawerTab(id(), "focus");
+  });
+  button.addEventListener("blur", () => {
+    warmHostDrawerTab(id(), "blur");
+  });
+}
+var PROP, WARMUP_ATTR = "data-canvas-host-warmup";
+var init_host_preload = __esm(() => {
+  init_fiber();
+  PROP = {
+    enter: "onPointerEnter",
+    leave: "onPointerLeave",
+    down: "onPointerDown",
+    focus: "onFocus",
+    blur: "onBlur"
+  };
+});
+
 // src/tabs/host-navigation.ts
 function leaveNativeFolderBrowser() {
   const layout = getHostDrawerSettings()?.layout;
@@ -6158,6 +6272,7 @@ function hostHasTab(id) {
 function navigateHostTab(id, suppliedButton) {
   internalNavigation++;
   try {
+    preloadHostDrawerTab(id, suppliedButton ?? null);
     leaveNativeFolderBrowser();
     const button = suppliedButton ?? findMainTabButton(id);
     const visible = !!button && button.getAttribute("aria-hidden") !== "true";
@@ -6218,6 +6333,7 @@ var init_host_navigation = __esm(() => {
   init_fiber();
   init_dispatch();
   init_buttons();
+  init_host_preload();
 });
 
 // src/os/start-strip-top-gate.ts
@@ -7224,7 +7340,9 @@ function createMenuEntry(entry, targetSide) {
   verb.textContent = STATE_VERB[entry.state];
   status.appendChild(verb);
   item.append(rail, tile, label, status);
+  bindHostDrawerTabWarmup(item, () => entry.liveId);
   item.addEventListener("click", () => {
+    preloadHostDrawerTab(entry.liveId);
     hideStartMenu();
     Promise.resolve().then(() => (init_actions(), {})).then((m) => openWindowInOwningDrawerByLiveId(entry.liveId));
   });
@@ -7817,6 +7935,7 @@ var init_start_menu = __esm(() => {
   init_configure_catalog();
   init_builtin_icons();
   init_core_tabs();
+  init_host_preload();
   init_start_menu_styles();
   init_log();
   init_start_menu_motion();
@@ -8195,6 +8314,7 @@ function ensureMirrorButton(container, listRoot, mirrorKey, insertBefore) {
     mirror.setAttribute("data-mirror-key", mirrorKey);
     mirror.addEventListener("click", onMirrorClick);
     mirror.addEventListener("contextmenu", onMirrorContextMenu);
+    bindHostDrawerTabWarmup(mirror);
     container.insertBefore(mirror, insertBefore);
   } else if (mirror.parentElement !== container || mirror !== insertBefore) {
     container.insertBefore(mirror, insertBefore);
@@ -8335,6 +8455,9 @@ function onMirrorClick(ev) {
     }
     return;
   }
+  const warmId = twin.liveId ?? mirror.getAttribute("data-tab-id") ?? "";
+  if (warmId)
+    preloadHostDrawerTab(warmId, twin.btn);
   if (isOsModeEnabled() && key && !key.startsWith("__")) {
     const osLiveId = twin.liveId ?? mirror.getAttribute("data-tab-id") ?? null;
     if (osLiveId) {
@@ -8444,6 +8567,7 @@ function teardownMainRenderer() {
 var MAIN_MIRROR_LIST_CLASS = "sidebar-ux-main-tab-list-mirror", MAIN_MIRROR_BTN_CLASS = "sidebar-ux-main-tab-mirror-btn", MAIN_MIRROR_LIST_MAIN_CLASS = "sidebar-ux-tab-list-main", MAIN_MIRROR_LIST_BOTTOM_CLASS = "sidebar-ux-tab-list-bottom", SETTINGS_MIRROR_KEY = "__canvas-settings__", _unsubModelChanged2 = null, _unsubGhostPresentation = null, _renderRaf = null;
 var init_main_renderer = __esm(() => {
   init_host_navigation();
+  init_host_preload();
   init_dispatch();
   init_state();
   init_start_strip_top_gate();
@@ -10113,7 +10237,7 @@ async function commitDraftToOwnedModel(draft, activeAtGestureStart, opts) {
         await Promise.resolve().then(() => init_secondary());
         const missing = missingSecondaryButtonKeys(model, desiredSide, (key) => host.resolve(key), (liveId) => {
           const content = getSecondaryWrapper()?.querySelector(".sidebar-ux-panel-content");
-          return !!content?.querySelector(`[data-canvas-moved="${cssEscape2(liveId)}"]`);
+          return !!content?.querySelector(`[data-canvas-moved="${cssEscape3(liveId)}"]`);
         });
         if (missing.length > 0) {
           dlog("[owned-commit] placement pass: model-vs-DOM divergence healed", {
@@ -10155,11 +10279,11 @@ async function commitDraftToOwnedModel(draft, activeAtGestureStart, opts) {
           placed.push(move);
           if (move.to === "secondary") {
             await assignToSecondary(id, { facadeKey: move.key, openOnClosed: false, setActiveWhenReady: false });
-            if (!getSecondaryWrapper()?.querySelector(`[data-canvas-moved="${cssEscape2(id)}"]`))
+            if (!getSecondaryWrapper()?.querySelector(`[data-canvas-moved="${cssEscape3(id)}"]`))
               throw new Error(`Could not place ${id} in the second drawer.`);
           } else {
             await unassignFromSecondary(id);
-            if (getSecondaryWrapper()?.querySelector(`[data-canvas-moved="${cssEscape2(id)}"]`))
+            if (getSecondaryWrapper()?.querySelector(`[data-canvas-moved="${cssEscape3(id)}"]`))
               throw new Error(`Could not return ${id} to the main drawer.`);
           }
         }
@@ -10232,7 +10356,7 @@ async function commitDraftToOwnedModel(draft, activeAtGestureStart, opts) {
                   await Promise.resolve().then(() => init_secondary());
                   await Promise.resolve().then(() => init_buttons());
                   const content = getSecondaryWrapper()?.querySelector(".sidebar-ux-panel-content");
-                  const rootPresent = !!content?.querySelector(`[data-canvas-moved="${cssEscape2(liveId)}"]`);
+                  const rootPresent = !!content?.querySelector(`[data-canvas-moved="${cssEscape3(liveId)}"]`);
                   if (!rootPresent) {
                     failed.push(move.key);
                     dwarn("[owned-commit] placement returned without secondary root", {
@@ -10886,21 +11010,21 @@ function findHostTabButton(tabId) {
   const sidebar = document.querySelector('[data-spindle-mount="sidebar"]');
   if (!sidebar)
     return null;
-  const exact = sidebar.querySelector(`button[data-tab-id="${cssEscape(tabId)}"]`);
+  const exact = sidebar.querySelector(`button[data-tab-id="${cssEscape2(tabId)}"]`);
   if (exact)
     return exact;
-  const title = sidebar.querySelector(`button[title="${cssEscape(tabId)}"]`);
+  const title = sidebar.querySelector(`button[title="${cssEscape2(tabId)}"]`);
   if (title)
     return title;
   if (tabId.includes(":")) {
     const bare = tabId.replace(/:\d+$/, "").split(":").pop();
     if (bare) {
-      return sidebar.querySelector(`button[data-tab-id="${cssEscape(bare)}"]`);
+      return sidebar.querySelector(`button[data-tab-id="${cssEscape2(bare)}"]`);
     }
   }
   return null;
 }
-function cssEscape(s) {
+function cssEscape2(s) {
   if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
     return CSS.escape(s);
   }
@@ -16654,10 +16778,10 @@ function findMainTabButton(tabId) {
     dwarn("findMainTabButton: no sidebar found");
     return null;
   }
-  const byId = sidebar.querySelector(`button[data-tab-id="${cssEscape2(tabId)}"]`);
+  const byId = sidebar.querySelector(`button[data-tab-id="${cssEscape3(tabId)}"]`);
   if (byId)
     return byId;
-  const byTitle = sidebar.querySelector(`button[title="${cssEscape2(tabId)}"]`);
+  const byTitle = sidebar.querySelector(`button[title="${cssEscape3(tabId)}"]`);
   if (byTitle) {
     if (!byTitle.getAttribute("data-tab-id")) {
       byTitle.setAttribute("data-tab-id", tabId);
@@ -16716,7 +16840,7 @@ function logTabButtonCensus(tag, opts) {
   const ids = new Set(dups.map(([id]) => id));
   dlog(`[tab-census] ${tag} ${rows.filter((row) => ids.has(row.split("|")[0] ?? "")).join(" || ")}`);
 }
-function cssEscape2(value) {
+function cssEscape3(value) {
   if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
     return CSS.escape(value);
   }
@@ -16866,7 +16990,9 @@ function addSecondaryTabButton(tab) {
   labelSpan.textContent = deriveShortName(tab.title, tab.shortName);
   labelSpan.style.cssText = showLabels ? `opacity:1;height:auto;margin-top:1px;transition:opacity 0.2s ease, height 0.2s ease, margin 0.2s ease` : `display:none;visibility:hidden;opacity:0;height:0;min-height:0;margin-top:0;transition:opacity 0.2s ease, height 0.2s ease, margin 0.2s ease`;
   btn.appendChild(labelSpan);
+  bindHostDrawerTabWarmup(btn);
   btn.addEventListener("click", () => {
+    preloadHostDrawerTab(tab.id);
     if (getModel()?.folderBrowser?.secondary) {
       const key = getHost()?.findKey(tab.id);
       if (key)
@@ -16915,7 +17041,7 @@ function addSecondaryTabButton(tab) {
   Promise.resolve().then(() => (init_tab_position(), {})).then((m) => reconcileTabListPin());
 }
 function removeSecondaryTabButton(tabId) {
-  const sel = `[data-tab-id="${cssEscape2(tabId)}"]`;
+  const sel = `[data-tab-id="${cssEscape3(tabId)}"]`;
   const btn = getSecondaryTabList()?.querySelector(sel) ?? getSecondaryWrapper()?.querySelector(sel);
   btn?.remove();
   if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
@@ -17140,6 +17266,7 @@ var init_buttons = __esm(() => {
   init_assignment();
   init_dispatch();
   init_tab_context_menu();
+  init_host_preload();
   init_canvas_hidden();
   init_ghost_presentation();
   _buttonTabIdLogged = new Set;

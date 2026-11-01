@@ -61,6 +61,7 @@ import { START_STRIP_TOP_DIVIDER_CLASS } from '../sidebar/styles'
 import { getBuiltinCatalog } from '../tabs/configure-catalog'
 import { BUILTIN_ICON_SVGS } from '../tabs/builtin-icons'
 import { isCoreTabId } from '../tabs/core-tabs'
+import { bindHostDrawerTabWarmup, preloadHostDrawerTab } from '../tabs/host-preload'
 import { injectStartMenuStyles, START_MENU_STYLE_ID } from './start-menu-styles'
 import { dlog } from '../debug/log'
 import {
@@ -340,7 +341,10 @@ function createMenuEntry(entry: StartMenuEntry, targetSide: Side): HTMLElement {
   status.appendChild(verb)
 
   item.append(rail, tile, label, status)
+  // Do not stamp data-tab-id — document-wide tab queries would adopt the row.
+  bindHostDrawerTabWarmup(item, () => entry.liveId)
   item.addEventListener('click', () => {
+    preloadHostDrawerTab(entry.liveId)
     hideStartMenu()
     // A launcher opens the window in its owner and preserves its position
     // and folder membership, regardless of which drawer's Start was used.

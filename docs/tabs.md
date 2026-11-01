@@ -123,6 +123,15 @@ For a primary → secondary move, the owned model selects the source replacement
 - The model remains the selection authority; do not adopt Lumiverse's potentially stale `tabBtnActive` after placement. A newer model primary selection supersedes the pending handoff.
 - Live DnD captures active selections before its mid-drag DOM changes, then uses this same post-commit handoff. Context-menu and non-organization Configure moves share the helper. While tab folders are on, strip drag is disabled and the organization commit owns this tail itself — do not stop at `host.activate` / `commandDrawerOpen`, and do not activate the primary a second time.
 
+### First-open panel warmup
+
+Built-in panels are lazy. Lumiverse preloads the chunk from the host button's
+pointerenter / pointerdown / focus so the first open skips `DrawerPanelLoading`.
+Canvas buttons are not those host buttons. `tabs/host-preload.ts` relays the
+host props (code-only — never `getBuiltInTabRoot`) from mirror, secondary, and
+Start-menu intent, and `navigateHostTab` preloads before it clicks or writes
+the store. See [pitfalls.md](pitfalls.md) §33.
+
 ### Mirror active-key rules (taskbar mode)
 
 - The Canvas exclusive key (`_state.activeKey`) drives highlight, header, and toggle-close — host `tabBtnActive` is **not** authoritative (stale after restore, first-tab reset after moves).

@@ -28,6 +28,7 @@
 // click forwards to the host Settings button, never a Canvas tab.
 
 import { navigateHostTab } from '../tabs/host-navigation'
+import { bindHostDrawerTabWarmup, preloadHostDrawerTab } from '../tabs/host-preload'
 import type { TabKey } from '../core/model'
 import {
   parseBuiltinKey,
@@ -413,6 +414,8 @@ function ensureMirrorButton(
     // Canvas-owned context menu (host Lumiverse menu only fires on host
     // React buttons — mirror strip is outside the host sidebar).
     mirror.addEventListener('contextmenu', onMirrorContextMenu)
+    // Host pointer-intent warmup. data-tab-id is stamped after create.
+    bindHostDrawerTabWarmup(mirror)
     container.insertBefore(mirror, insertBefore)
   } else if (mirror.parentElement !== container || mirror !== insertBefore) {
     container.insertBefore(mirror, insertBefore)
@@ -655,6 +658,12 @@ function onMirrorClick(ev: Event): void {
     }
     return
   }
+
+  // Before the OS early-return and before navigateHostTab. A pointerdown on
+  // this mirror already warmed; this covers keyboard activation and the
+  // async OS toggle, which does not reach navigateHostTab in this turn.
+  const warmId = twin.liveId ?? mirror.getAttribute('data-tab-id') ?? ''
+  if (warmId) preloadHostDrawerTab(warmId, twin.btn)
 
   // OS mode (D4, spec §4.3): every regular strip click is the window-state
   // toggle through the one action — the MODEL displayed predicate decides

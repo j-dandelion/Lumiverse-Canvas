@@ -394,3 +394,32 @@ same id was hidden in both places, it is unhidden in Canvas too. Turning the
 option off stops enforcement; it does not restore the old Lumiverse hidden
 list. Do not conflate this with `menuHiddenTabIds`, which only controls
 Start-menu listing.
+
+## 33. First drawer-panel open must warm the host chunk (do not mount it)
+
+**Symptom:** with Canvas on, the first click of a built-in tab shows Lumiverse's
+"Loading" row and circular spinner (`[data-drawer-panel-loading]`) for about
+half a second. Switching away and back is instant. Canvas off, the same click
+does not flash.
+
+**Cause:** `ensureRegistryRoot` mounts the panel inside `Suspense`. The fallback
+stays `visibility: hidden` for 180ms, then reveals. The host avoids that by
+calling `preloadDrawerTab` from `useDrawerTabPreload` (pointerenter +100ms,
+pointerdown, focus) before the click mounts the root. Canvas owns the desktop
+surface, so those host buttons are `pointer-events: none`. A mirror
+`button.click()` does not fire `pointerdown`. `setDrawerTab` / `openDrawer` do
+not preload. The chunk import then starts in the same turn as the mount and
+outlives the 180ms grace. The registry root and the loaded module are cached,
+so the second visit is instant.
+
+**Rule:** warm through `tabs/host-preload.ts`. It relays the host button's
+React `onPointerDown` / `onPointerEnter` / `onFocus` (and the leave/blur
+cancels) from the fiber. Do not `dispatchEvent` a pointerdown (strip drag and
+the long-press menu see it). Do not call `getBuiltInTabRoot` or
+`ensureRegistryRoot` to warm — that mounts the panel and starts its data
+reads. Bind the five intent listeners on mirror, secondary, and Start-menu
+buttons (Start must not stamp `data-tab-id`). Call `preloadHostDrawerTab`
+before `navigateHostTab`'s click and store writes, and before the mirror / OS
+early return. An aria-hidden folder anchor has no preload props; if every
+host button for that id is an anchor, the relay no-ops. Do not paper over a
+remaining flash by hiding `DrawerPanelLoading`.

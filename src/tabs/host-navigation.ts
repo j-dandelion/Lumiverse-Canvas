@@ -6,6 +6,7 @@ import { getMainSidebar } from '../dom/lumiverse'
 import { dispatch, getHost, getModel } from '../recon/dispatch'
 import { currentLifecycleGeneration, isLifecycleCurrent } from '../lifecycle/instance'
 import { findMainTabButton } from './buttons'
+import { preloadHostDrawerTab } from './host-preload'
 
 /** Staging keeps folder browsing in a local React hook. A store navigation
  * alone cannot leave it when the target is the already remembered tab. */
@@ -44,6 +45,11 @@ function hostHasTab(id: string): boolean {
 export function navigateHostTab(id: string, suppliedButton?: HTMLElement | null): boolean {
   internalNavigation++
   try {
+    // Start the host chunk warmup before click / setDrawerTab / openDrawer.
+    // Same-tick preload does not hide a cold import by itself; pointerdown
+    // on the Canvas button is the head start. This covers paths that never
+    // hit the host onClick (folder anchors, store fallback).
+    preloadHostDrawerTab(id, suppliedButton ?? null)
     leaveNativeFolderBrowser()
     const button = suppliedButton ?? findMainTabButton(id) as HTMLElement | null
     // Ordinary buttons keep their host handler (including native side effects).

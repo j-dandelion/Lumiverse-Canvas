@@ -78,6 +78,38 @@ assert(navigateHostTab('theme', button as unknown as HTMLElement) === true, 'hid
 assert(!calls.includes('click'), 'aria-hidden anchor is not clicked')
 assert(calls.includes('openDrawer:theme'), `hidden anchor uses openDrawer (${calls.join(',')})`)
 
+function withWarmup(btn: Btn, tag: string): Btn {
+  const wrapped = btn as Btn & { __reactFiber$warm?: unknown }
+  wrapped.__reactFiber$warm = {
+    memoizedProps: {
+      onPointerDown: (event: { isPrimary?: boolean; button?: number; pointerType?: string }) => {
+        calls.push(`preload:${tag}:${String(event.isPrimary)}:${String(event.button)}:${String(event.pointerType)}`)
+      },
+    },
+  }
+  return wrapped
+}
+
+// Chunk warmup must start before either store fallback, and before click.
+drawerTab = 'profile'
+calls.length = 0
+button = withWarmup(visibleButton(), 'council')
+assert(navigateHostTab('council', button as unknown as HTMLElement) === true, 'warmed unstuck click returns true')
+assert(calls[0] === 'preload:council:true:0:mouse', `preload is first and uses the host hook shape (${calls.join(',')})`)
+assert(calls.indexOf('preload:council:true:0:mouse') < calls.indexOf('click'), 'preload runs before click')
+assert(calls.indexOf('preload:council:true:0:mouse') < calls.indexOf('setDrawerTab:council'), 'preload runs before setDrawerTab')
+
+drawerTab = 'profile'
+calls.length = 0
+button = withWarmup({
+  getAttribute: (name: string) => name === 'aria-hidden' ? 'true' : null,
+  click: () => { calls.push('click') },
+}, 'theme')
+assert(navigateHostTab('theme', button as unknown as HTMLElement) === true, 'warmed anchor returns true')
+assert(calls[0] === 'preload:theme:true:0:mouse', `anchor preload is first (${calls.join(',')})`)
+assert(!calls.includes('click'), 'warmed anchor is still not clicked')
+assert(calls.indexOf('preload:theme:true:0:mouse') < calls.indexOf('openDrawer:theme'), 'preload runs before openDrawer')
+
 if (failed > 0) {
   console.error(`FAILED: ${failed}`)
   process.exitCode = 1
