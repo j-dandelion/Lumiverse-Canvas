@@ -308,10 +308,12 @@ export async function commitDraftToOwnedModel(
     // the moved button must still be in the secondary list. Skipped when
     // the caller already captured + applies the chrome itself (live DnD —
     // its pre-hide captures are authoritative and would otherwise double-
-    // apply the handoffs).
+    // apply the handoffs). Organization commits own the tail themselves
+    // (strip DnD is disabled while organization is set), so they still
+    // capture the secondary neighbor even with skipChrome.
     const mirrorChrome = new Map<TabKey, MainMirrorMoveChrome>()
     const secondaryChrome = new Map<TabKey, SecondaryMoveChrome>()
-    if (!opts?.skipChrome) {
+    if (!opts?.skipChrome || draft.organization) {
       for (const move of plannedMoves) {
         const liveId = host.resolve(move.key)
         if (!liveId) continue
@@ -465,15 +467,50 @@ export async function commitDraftToOwnedModel(
     // secondary neighbor handoff for moves-to-primary. Same helpers the
     // right-click and DnD paths use. Skipped with skipChrome — the DnD
     // caller applies its own (pre-hide) captures after the commit.
+    // Organization commits are the exception to skipChrome: strip DnD does
+    // not run, so this tail is the only content handoff. host.activate +
+    // commandDrawerOpen park once and miss a later host panelContent swap.
     if (draft.organization) {
       if (!isLifecycleCurrent(generation)) return { ok: false, error: 'Canvas was disabled during the edit.', superseded: true }
       const next = getModel()
       const { commandDrawerOpen } = await import('../os/drawer-command')
       if (!isLifecycleCurrent(generation)) return { ok: false, error: 'Canvas was disabled during the edit.', superseded: true }
+      for (const move of plannedMoves) {
+        const liveId = host.resolve(move.key)
+        if (!liveId) continue
+        try {
+          if (move.to === 'secondary') {
+            await applyMainMirrorMoveChrome(
+              mirrorChrome.get(move.key) ?? { neighborBtn: null, reassertId: null },
+              liveId,
+            )
+          } else {
+            await applySecondaryNeighborHandoff(
+              secondaryChrome.get(move.key) ?? { neighborBtn: null },
+              liveId,
+            )
+          }
+        } catch (err) {
+          dwarn('[owned-commit] chrome handoff failed for', move.key, String(err))
+        }
+        if (!isLifecycleCurrent(generation)) return { ok: false, error: 'Canvas was disabled during the edit.', superseded: true }
+      }
       for (const side of ['primary', 'secondary'] as const) {
-        if (next?.folderBrowser?.[side]) { if (next.drawers[side].open) commandDrawerOpen(side, true); continue }
-        const key = next?.active[side], id = key ? host.resolve(key) : null
-        if (id && (plannedMoves.length || model.folderBrowser?.[side])) { await host.activate(side, id); if (!isLifecycleCurrent(generation)) return { ok: false, error: 'Canvas was disabled during the edit.', superseded: true }; if (next?.drawers[side].open) commandDrawerOpen(side, true) }
+        if (next?.folderBrowser?.[side]) {
+          if (next.drawers[side].open) commandDrawerOpen(side, true)
+          continue
+        }
+        // Primary content is the mirror tail above. A second host.activate
+        // clicks the same host button and can toggle the selection.
+        if (side === 'secondary') {
+          const key = next?.active.secondary
+          const id = key ? host.resolve(key) : null
+          if (id && (plannedMoves.length || model.folderBrowser?.secondary)) {
+            await host.activate('secondary', id)
+            if (!isLifecycleCurrent(generation)) return { ok: false, error: 'Canvas was disabled during the edit.', superseded: true }
+          }
+        }
+        if (next?.drawers[side].open) commandDrawerOpen(side, true)
       }
     } else if (!opts?.skipChrome) {
       for (const move of plannedMoves) {

@@ -10083,7 +10083,7 @@ async function commitDraftToOwnedModel(draft, activeAtGestureStart, opts) {
     }
     const mirrorChrome = new Map;
     const secondaryChrome = new Map;
-    if (!opts?.skipChrome) {
+    if (!opts?.skipChrome || draft.organization) {
       for (const move of plannedMoves) {
         const liveId = host.resolve(move.key);
         if (!liveId)
@@ -10236,20 +10236,39 @@ async function commitDraftToOwnedModel(draft, activeAtGestureStart, opts) {
       await Promise.resolve();
       if (!isLifecycleCurrent(generation))
         return { ok: false, error: "Canvas was disabled during the edit.", superseded: true };
+      for (const move of plannedMoves) {
+        const liveId = host.resolve(move.key);
+        if (!liveId)
+          continue;
+        try {
+          if (move.to === "secondary") {
+            await applyMainMirrorMoveChrome(mirrorChrome.get(move.key) ?? { neighborBtn: null, reassertId: null }, liveId);
+          } else {
+            await applySecondaryNeighborHandoff(secondaryChrome.get(move.key) ?? { neighborBtn: null }, liveId);
+          }
+        } catch (err) {
+          dwarn("[owned-commit] chrome handoff failed for", move.key, String(err));
+        }
+        if (!isLifecycleCurrent(generation))
+          return { ok: false, error: "Canvas was disabled during the edit.", superseded: true };
+      }
       for (const side of ["primary", "secondary"]) {
         if (next?.folderBrowser?.[side]) {
           if (next.drawers[side].open)
             commandDrawerOpen(side, true);
           continue;
         }
-        const key = next?.active[side], id = key ? host.resolve(key) : null;
-        if (id && (plannedMoves.length || model.folderBrowser?.[side])) {
-          await host.activate(side, id);
-          if (!isLifecycleCurrent(generation))
-            return { ok: false, error: "Canvas was disabled during the edit.", superseded: true };
-          if (next?.drawers[side].open)
-            commandDrawerOpen(side, true);
+        if (side === "secondary") {
+          const key = next?.active.secondary;
+          const id = key ? host.resolve(key) : null;
+          if (id && (plannedMoves.length || model.folderBrowser?.secondary)) {
+            await host.activate("secondary", id);
+            if (!isLifecycleCurrent(generation))
+              return { ok: false, error: "Canvas was disabled during the edit.", superseded: true };
+          }
         }
+        if (next?.drawers[side].open)
+          commandDrawerOpen(side, true);
       }
     } else if (!opts?.skipChrome) {
       for (const move of plannedMoves) {
@@ -18001,8 +18020,12 @@ function setCanvasMainNoActive(noActive) {
   }
 }
 function onMainMirrorTabActivated(title, opts) {
-  if (!_active3)
+  if (!_active3) {
+    if (opts?.diagnosticTag) {
+      dlog(`[main-mirror] move-content-diagnostic ${JSON.stringify({ tag: opts.diagnosticTag, phase: "mirror-inactive" })}`);
+    }
     return;
+  }
   if (title)
     setCanvasMainTitle(title);
   try {
@@ -18016,12 +18039,125 @@ function onMainMirrorTabActivated(title, opts) {
     });
   } catch {}
   ensureHostContentParked();
+  if (opts?.diagnosticTag) {
+    logMainMoveContentDiagnostic(opts.diagnosticTag, "after-immediate-park");
+  }
   if (opts?.open === false) {
     dlog("[main-mirror] activation without open (restore re-assert)");
   } else {
     openCanvasMainDrawer();
   }
-  requestAnimationFrame(() => ensureHostContentParked());
+  const diagnosticShell = _shell;
+  const followReplacement = (phase) => {
+    if (!_active3 || _shell !== diagnosticShell)
+      return;
+    if (opts?.stillSelected && !opts.stillSelected())
+      return;
+    ensureHostContentParked();
+    if (opts?.diagnosticTag)
+      logMainMoveContentDiagnostic(opts.diagnosticTag, phase);
+  };
+  requestAnimationFrame(() => followReplacement("after-next-frame-park"));
+  if (opts?.stillSelected || opts?.diagnosticTag) {
+    for (const delay of [100, 500, 1500]) {
+      setTimeout(() => followReplacement(`after-${delay}ms`), delay);
+    }
+  }
+}
+function logMainMoveContentDiagnostic(tag, phase) {
+  const describe = (node) => {
+    if (!node)
+      return null;
+    const el = node;
+    let rect = null;
+    let computed = null;
+    try {
+      const r = el.getBoundingClientRect();
+      rect = {
+        x: Math.round(r.x),
+        y: Math.round(r.y),
+        width: Math.round(r.width),
+        height: Math.round(r.height)
+      };
+    } catch {}
+    try {
+      if (typeof getComputedStyle === "function") {
+        const s = getComputedStyle(el);
+        computed = {
+          display: s.display,
+          visibility: s.visibility,
+          opacity: s.opacity,
+          pointerEvents: s.pointerEvents
+        };
+      }
+    } catch {}
+    const childSummary = (child) => {
+      const c = child;
+      return {
+        tag: c.tagName,
+        className: String(c.className ?? "").slice(0, 100),
+        id: c.id || undefined,
+        tabId: c.getAttribute?.("data-tab-id") ?? undefined,
+        moved: c.hasAttribute?.("data-canvas-moved") ?? false,
+        childCount: c.children?.length ?? 0,
+        grandchildren: Array.from(c.children ?? []).slice(0, 3).map((g) => {
+          const e = g;
+          return `${e.tagName}.${String(e.className ?? "").slice(0, 60)}`;
+        })
+      };
+    };
+    return {
+      tag: el.tagName,
+      className: String(el.className ?? "").slice(0, 120),
+      id: el.id || undefined,
+      connected: el.isConnected,
+      parent: el.parentElement ? `${el.parentElement.tagName}.${String(el.parentElement.className ?? "").slice(0, 80)}` : null,
+      inline: {
+        display: el.style?.display ?? "",
+        visibility: el.style?.visibility ?? "",
+        opacity: el.style?.opacity ?? "",
+        position: el.style?.position ?? ""
+      },
+      computed,
+      rect,
+      childCount: el.children?.length ?? 0,
+      children: Array.from(el.children ?? []).slice(0, 4).map(childSummary)
+    };
+  };
+  let hostDrawer = null;
+  try {
+    const state = findHostStoreApi()?.getState?.();
+    if (state) {
+      hostDrawer = {
+        drawerTab: state.drawerTab ?? null,
+        drawerOpen: state.drawerOpen ?? null,
+        pendingActiveTabReset: state.pendingActiveTabReset ?? null
+      };
+    }
+  } catch {}
+  let activeButton = null;
+  try {
+    const button = getMainSidebar()?.querySelector('button.tabBtnActive, button[class*="tabBtnActive"]');
+    if (button) {
+      activeButton = {
+        tabId: button.getAttribute("data-tab-id"),
+        title: button.getAttribute("title"),
+        ariaHidden: button.getAttribute("aria-hidden"),
+        className: String(button.className ?? "").slice(0, 120)
+      };
+    }
+  } catch {}
+  const snapshot = {
+    tag,
+    phase,
+    canvas: { active: _active3, open: _open, title: _shell?.title.textContent ?? null },
+    hostDrawer,
+    activeButton,
+    queriedHostPanelContent: describe(getMainPanelContent()),
+    cachedPanelContent: describe(_contentEl),
+    shellContent: describe(_shell?.content ?? null)
+  };
+  dlog(`[main-mirror] move-content-diagnostic ${JSON.stringify(snapshot)}`);
 }
 function __resetMainMirrorForTest() {
   teardownMainMirror();
@@ -19423,19 +19559,46 @@ async function applyMainMirrorMoveChrome(chrome, liveId) {
   if (!id || id === liveId)
     return;
   await Promise.resolve().then(() => init_buttons());
+  if (_model?.active.primary !== key)
+    return;
   const btn = findMainTabButton(id);
+  const title = btn?.getAttribute("title") || btn?.getAttribute("aria-label") || undefined;
+  const diagnosticTag = `move:${liveId}->${id}:${Date.now()}`;
+  const buttonState = btn ? {
+    connected: btn.isConnected,
+    tabId: btn.getAttribute("data-tab-id"),
+    title,
+    ariaHidden: btn.getAttribute("aria-hidden"),
+    className: String(btn.className ?? "").slice(0, 120),
+    display: btn.style?.display ?? ""
+  } : null;
+  let navigationResult = null;
   if (btn && btn.isConnected) {
     dlog(`[tabmove] apply chrome: re-asserting model active content (${id})`);
+    dlog(`[tabmove] main-content navigation ${JSON.stringify({ diagnosticTag, key, button: buttonState })}`);
     try {
-      if (btn.getAttribute("aria-hidden") === "true") {
-        await Promise.resolve().then(() => init_host_navigation());
-        navigateHostTab(id, btn);
-      } else
-        btn.click();
-    } catch {}
+      await Promise.resolve().then(() => init_host_navigation());
+      if (_model?.active.primary !== key)
+        return;
+      navigationResult = navigateHostTab(id, btn);
+    } catch (err) {
+      dlog(`[tabmove] main-content navigation threw ${JSON.stringify({ diagnosticTag, error: String(err) })}`);
+    }
   } else {
     dlog("[tabmove] apply chrome: re-assert button not found in main sidebar", { id });
   }
+  dlog(`[tabmove] main-content navigation result ${JSON.stringify({ diagnosticTag, id, navigationResult })}`);
+  try {
+    await Promise.resolve().then(() => init_main_mirror_drawer());
+    if (_model?.active.primary === key) {
+      const generation = currentLifecycleGeneration();
+      onMainMirrorTabActivated(title, {
+        open: false,
+        diagnosticTag,
+        stillSelected: () => isLifecycleCurrent(generation) && _model?.active.primary === key
+      });
+    }
+  } catch {}
 }
 async function captureSecondaryNeighborForMove(liveId) {
   if (getModel()?.drawers.secondary.open !== true)
