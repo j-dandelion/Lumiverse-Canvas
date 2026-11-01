@@ -123,7 +123,7 @@ export function ConfigureOrganization(props: {
           <button type="button" class="canvas-organization-icon" aria-label={`Edit ${item.name} icon`} aria-expanded={iconEditor === item.id} aria-controls={`canvas-organization-icons-${item.id}`} onClick={() => setIconEditor(iconEditor === item.id ? null : item.id)} dangerouslySetInnerHTML={{ __html: folderIconSvg(item) }}/>
           <OrganizationName id={item.id} kind="folder" value={item.name} onSave={name => update(id, { name })}/>
           <small class="canvas-organization-count" aria-label={`${item.children.length} tabs`}>{item.children.length}</small>
-          {more(id, item.type === 'folder' ? item.name : item.label || 'divider')}
+          {more(id, item.name)}
         </div>
         {actions(id, index, undefined, item)}
         {iconEditor === item.id && <div id={`canvas-organization-icons-${item.id}`} class="canvas-organization-icons" role="group" aria-label="Folder icon">

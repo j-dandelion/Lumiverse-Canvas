@@ -531,7 +531,7 @@ export function renderMainMirrorTabs(): void {
     if (shouldSweepMainStripChild(el, isStartAtStripTopGate())) mainSection.removeChild(el)
   }
   // Nested leftovers (a parked secondary button is normally a direct child).
-  for (const el of Array.from(mainSection.querySelectorAll('button[data-tab-id]'))) {
+  for (const el of Array.from(mainSection.querySelectorAll('button[data-tab-id]')) as HTMLElement[]) {
     if (shouldSweepMainStripChild(el, isStartAtStripTopGate()) && el.parentElement) el.remove()
   }
 
