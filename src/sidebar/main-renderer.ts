@@ -51,6 +51,7 @@ import {
   findMainTabButton,
   isSettingsButton,
   deriveShortName,
+  logTabButtonCensus,
 } from '../tabs/buttons'
 import { dlog, dwarn } from '../debug/log'
 import { START_STRIP_TOP_DIVIDER_CLASS } from './styles'
@@ -64,6 +65,17 @@ export const MAIN_MIRROR_LIST_CLASS = 'sidebar-ux-main-tab-list-mirror'
 
 /** Mirror button class (also carries data-tab-id for shared pin-host CSS). */
 export const MAIN_MIRROR_BTN_CLASS = 'sidebar-ux-main-tab-mirror-btn'
+
+/** A parked secondary button must not survive next to its mirror. Folder
+ *  and divider nodes have no data-tab-id, so the organization marker still
+ *  protects them. Folder-member mirrors keep the mirror class. */
+export function shouldSweepMainStripChild(el: HTMLElement, startAtStripTop: boolean): boolean {
+  if (el.classList.contains(MAIN_MIRROR_BTN_CLASS)) return false
+  if (el.tagName === 'BUTTON' && el.getAttribute('data-tab-id')) return true
+  if (el.getAttribute('data-canvas-organization') != null) return false
+  if (el.getAttribute('data-canvas-os-start') !== null && startAtStripTop) return false
+  return true
+}
 
 /**
  * Scrollable upper section of the main-mirror strip (built-in + extension tabs).
@@ -513,13 +525,11 @@ export function renderMainMirrorTabs(): void {
   // pinned-position invariant (LUMI-14).
   for (const child of Array.from(mainSection.children)) {
     const el = child as HTMLElement
-    if (
-      !el.classList.contains(MAIN_MIRROR_BTN_CLASS) &&
-      el.getAttribute?.('data-canvas-organization') == null &&
-      !(el.getAttribute?.('data-canvas-os-start') !== null && isStartAtStripTopGate())
-    ) {
-      mainSection.removeChild(el)
-    }
+    if (shouldSweepMainStripChild(el, isStartAtStripTopGate())) mainSection.removeChild(el)
+  }
+  // Nested leftovers (a parked secondary button is normally a direct child).
+  for (const el of Array.from(mainSection.querySelectorAll('button[data-tab-id]'))) {
+    if (shouldSweepMainStripChild(el, isStartAtStripTopGate()) && el.parentElement) el.remove()
   }
 
   // Settings: pinned to strip bottom with separator (host .sidebarBottom).
@@ -569,6 +579,8 @@ export function renderMainMirrorTabs(): void {
       ''
     if (title) setCanvasMainTitle(title)
   }
+
+  logTabButtonCensus('render')
 
   dlog('[main-renderer] render tabs', {
     order: Array.from(

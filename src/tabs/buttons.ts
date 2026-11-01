@@ -16,7 +16,7 @@
 import { getMainSidebar } from '../dom/lumiverse'
 import { getHostDrawerSettings } from '../dom/host-settings'
 import { getDrawerTabs } from '../store'
-import { dlog, dwarn } from '../debug/log'
+import { dlog, dwarn, isDebug } from '../debug/log'
 import { isShowTabLabels } from '../sidebar/drawer-sync'
 import {
   closeSecondarySidebar,
@@ -156,6 +156,39 @@ export function findMainTabButton(tabId: string): Element | null {
  * available in TS lib.dom depending on target. This is a minimal escape for
  * the characters that can actually appear in our tabIds.
  */
+/** Flat, console-export-safe inventory. Collapsed object logs hide duplicates. */
+export function logTabButtonCensus(tag: string, opts?: { always?: boolean }): void {
+  if (!isDebug() || typeof document === 'undefined') return
+  const nodes = Array.from(document.querySelectorAll('button[data-tab-id], button[data-mirror-key]')) as HTMLElement[]
+  const rows: string[] = []
+  const counts = new Map<string, number>()
+  for (const btn of nodes) {
+    const id = btn.getAttribute('data-tab-id') || btn.getAttribute('data-mirror-key') || '?'
+    let display = btn.style.display
+    try {
+      if (!display && typeof getComputedStyle === 'function') display = getComputedStyle(btn).display
+    } catch { /* non-DOM test */ }
+    const visible = display !== 'none' && btn.getAttribute('aria-hidden') !== 'true' && !btn.hasAttribute('data-canvas-folder-member')
+    if (!visible) continue
+    counts.set(id, (counts.get(id) ?? 0) + 1)
+    const parent = btn.parentElement
+    const parentName = (parent?.className?.toString() || parent?.id || '?').replace(/\s+/g, '.').slice(0, 48)
+    rows.push([
+      id,
+      `mirror=${btn.classList.contains('sidebar-ux-main-tab-mirror-btn')}`,
+      `key=${btn.getAttribute('data-mirror-key') ?? ''}`,
+      `org=${btn.getAttribute('data-canvas-organization') ?? ''}`,
+      `parent=${parentName}`,
+    ].join('|'))
+  }
+  const dups = [...counts.entries()].filter(([, count]) => count > 1)
+  if (!dups.length && !opts?.always) return
+  dlog(`[tab-census] ${tag} visible=${rows.length} dups=${dups.map(([id, count]) => `${id}x${count}`).join(',') || 'none'}`)
+  if (!dups.length) return
+  const ids = new Set(dups.map(([id]) => id))
+  dlog(`[tab-census] ${tag} ${rows.filter(row => ids.has(row.split('|')[0] ?? '')).join(' || ')}`)
+}
+
 export function cssEscape(value: string): string {
   if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
     return CSS.escape(value)
@@ -494,10 +527,20 @@ export function addSecondaryTabButton(tab: SecondaryTabDescriptor): void {
 export function removeSecondaryTabButton(tabId: string): void {
   // Prefer the tab list (works pinned or unpinned). Fall back to wrapper
   // for any stray buttons that might still live under the drawer chrome.
+  const sel = `[data-tab-id="${cssEscape(tabId)}"]`
   const btn =
-    getSecondaryTabList()?.querySelector(`[data-tab-id="${CSS.escape(tabId)}"]`) ??
-    getSecondaryWrapper()?.querySelector(`[data-tab-id="${CSS.escape(tabId)}"]`)
+    getSecondaryTabList()?.querySelector(sel) ??
+    getSecondaryWrapper()?.querySelector(sel)
   btn?.remove()
+  // Organization drag parks the secondary button in the main strip before
+  // unassign looks here. Leave it and the next mirror render draws a second
+  // visible copy beside it. Mirror buttons stay; they are the real strip.
+  if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+    for (const el of Array.from(document.querySelectorAll(`.sidebar-ux-tab-list-main ${sel}`))) {
+      if ((el as HTMLElement).classList?.contains?.('sidebar-ux-main-tab-mirror-btn')) continue
+      el.remove()
+    }
+  }
   // Last tab removed: unpin empty secondary strip under taskbar mode.
   void import('../sidebar/tab-position').then((m) => m.reconcileTabListPin())
 }

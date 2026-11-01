@@ -258,6 +258,9 @@ function setDebug(value) {
     }
   }).catch(() => {});
 }
+function isDebug() {
+  return DEBUG;
+}
 function dlog(...args) {
   if (!DEBUG)
     return;
@@ -7976,6 +7979,17 @@ var init_chrome_locations = __esm(() => {
 });
 
 // src/sidebar/main-renderer.ts
+function shouldSweepMainStripChild(el, startAtStripTop) {
+  if (el.classList.contains(MAIN_MIRROR_BTN_CLASS))
+    return false;
+  if (el.tagName === "BUTTON" && el.getAttribute("data-tab-id"))
+    return true;
+  if (el.getAttribute("data-canvas-organization") != null)
+    return false;
+  if (el.getAttribute("data-canvas-os-start") !== null && startAtStripTop)
+    return false;
+  return true;
+}
 function directChildByClass(parent, className) {
   for (const child of Array.from(parent.children)) {
     const el = child;
@@ -8243,9 +8257,12 @@ function renderMainMirrorTabs() {
   }
   for (const child of Array.from(mainSection.children)) {
     const el = child;
-    if (!el.classList.contains(MAIN_MIRROR_BTN_CLASS) && el.getAttribute?.("data-canvas-organization") == null && !(el.getAttribute?.("data-canvas-os-start") !== null && isStartAtStripTopGate())) {
+    if (shouldSweepMainStripChild(el, isStartAtStripTopGate()))
       mainSection.removeChild(el);
-    }
+  }
+  for (const el of Array.from(mainSection.querySelectorAll("button[data-tab-id]"))) {
+    if (shouldSweepMainStripChild(el, isStartAtStripTopGate()) && el.parentElement)
+      el.remove();
   }
   const settingsTwin = findSettingsTwin();
   if (settingsTwin) {
@@ -8279,6 +8296,7 @@ function renderMainMirrorTabs() {
     if (title)
       setCanvasMainTitle(title);
   }
+  logTabButtonCensus("render");
   dlog("[main-renderer] render tabs", {
     order: Array.from(list.querySelectorAll(`button.${MAIN_MIRROR_BTN_CLASS}`)).map((b) => b.getAttribute("data-mirror-key") || "?"),
     activeKey,
@@ -9770,6 +9788,7 @@ async function assignToSecondary(tabId, opts) {
   } else {
     await assignBuiltInTabToSecondary(ctx);
   }
+  scheduleTabCensus(`assign:${tab.tabId}`);
 }
 async function unassignFromSecondary(tabId) {
   dlog(`[SecondaryDrawer] unassigning ${tabId} from secondary`);
@@ -9911,6 +9930,13 @@ async function unassignFromSecondary(tabId) {
     closeSecondarySidebar();
     updateDrawerTabVisibility();
   }
+  scheduleTabCensus(`unassign:${tabId}`);
+}
+function scheduleTabCensus(tag) {
+  logTabButtonCensus(tag, { always: true });
+  if (!isDebug() || typeof window === "undefined")
+    return;
+  window.setTimeout(() => logTabButtonCensus(`${tag}:300ms`, { always: true }), 300);
 }
 function activateSecondaryTab(tabId) {
   _activeTabId = tabId;
@@ -9931,6 +9957,7 @@ function teardownSecondaryDrawer() {
 }
 var _state2 = "closed", _activeTabId = null, _restoringFromLayout = false, _suppressAutoActivation = false;
 var init_secondary_drawer = __esm(() => {
+  init_log();
   init_drawer_observer();
   init_buttons();
   init_assignment();
@@ -16070,6 +16097,7 @@ function makeSession(source, id, item, from, event) {
           cleanupVisuals(session, false);
           activeDrag = null;
           Promise.resolve().then(() => (init_folder_ui(), {})).then((module) => renderFolders());
+          Promise.resolve().then(() => (init_buttons(), {})).then((m) => logTabButtonCensus("org-drag-commit", { always: true }));
         }
       }
     });
@@ -16652,6 +16680,42 @@ function findMainTabButton(tabId) {
   dwarn(`findMainTabButton: no button for id="${tabId}" (title="${tab.title}") found among ${buttons.length} buttons`);
   return null;
 }
+function logTabButtonCensus(tag, opts) {
+  if (!isDebug() || typeof document === "undefined")
+    return;
+  const nodes = Array.from(document.querySelectorAll("button[data-tab-id], button[data-mirror-key]"));
+  const rows = [];
+  const counts = new Map;
+  for (const btn of nodes) {
+    const id = btn.getAttribute("data-tab-id") || btn.getAttribute("data-mirror-key") || "?";
+    let display = btn.style.display;
+    try {
+      if (!display && typeof getComputedStyle === "function")
+        display = getComputedStyle(btn).display;
+    } catch {}
+    const visible = display !== "none" && btn.getAttribute("aria-hidden") !== "true" && !btn.hasAttribute("data-canvas-folder-member");
+    if (!visible)
+      continue;
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+    const parent = btn.parentElement;
+    const parentName = (parent?.className?.toString() || parent?.id || "?").replace(/\s+/g, ".").slice(0, 48);
+    rows.push([
+      id,
+      `mirror=${btn.classList.contains("sidebar-ux-main-tab-mirror-btn")}`,
+      `key=${btn.getAttribute("data-mirror-key") ?? ""}`,
+      `org=${btn.getAttribute("data-canvas-organization") ?? ""}`,
+      `parent=${parentName}`
+    ].join("|"));
+  }
+  const dups = [...counts.entries()].filter(([, count]) => count > 1);
+  if (!dups.length && !opts?.always)
+    return;
+  dlog(`[tab-census] ${tag} visible=${rows.length} dups=${dups.map(([id, count]) => `${id}x${count}`).join(",") || "none"}`);
+  if (!dups.length)
+    return;
+  const ids = new Set(dups.map(([id]) => id));
+  dlog(`[tab-census] ${tag} ${rows.filter((row) => ids.has(row.split("|")[0] ?? "")).join(" || ")}`);
+}
 function cssEscape2(value) {
   if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
     return CSS.escape(value);
@@ -16851,8 +16915,16 @@ function addSecondaryTabButton(tab) {
   Promise.resolve().then(() => (init_tab_position(), {})).then((m) => reconcileTabListPin());
 }
 function removeSecondaryTabButton(tabId) {
-  const btn = getSecondaryTabList()?.querySelector(`[data-tab-id="${CSS.escape(tabId)}"]`) ?? getSecondaryWrapper()?.querySelector(`[data-tab-id="${CSS.escape(tabId)}"]`);
+  const sel = `[data-tab-id="${cssEscape2(tabId)}"]`;
+  const btn = getSecondaryTabList()?.querySelector(sel) ?? getSecondaryWrapper()?.querySelector(sel);
   btn?.remove();
+  if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+    for (const el of Array.from(document.querySelectorAll(`.sidebar-ux-tab-list-main ${sel}`))) {
+      if (el.classList?.contains?.("sidebar-ux-main-tab-mirror-btn"))
+        continue;
+      el.remove();
+    }
+  }
   Promise.resolve().then(() => (init_tab_position(), {})).then((m) => reconcileTabListPin());
 }
 function findNeighborSecondaryButtonFor(tabId) {

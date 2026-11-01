@@ -23,6 +23,10 @@ export function setDebug(value: boolean): void {
   }).catch(() => { /* backend not ready yet — will sync on first save */ })
 }
 
+export function isDebug(): boolean {
+  return DEBUG
+}
+
 export function dlog(...args: unknown[]): void {
   if (!DEBUG) return
   // eslint-disable-next-line no-console

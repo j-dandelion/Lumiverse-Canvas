@@ -63,6 +63,12 @@ Live-verified 2026-11-01: moving the active main tab (Spindle) to the second dra
 - Never adopt the host's stale `tabBtnActive` over the model selection.
 - For live diagnosis, the move path supplies a `diagnosticTag`. Debug logs record the navigation result and main/host selection plus the queried, cached, and parked content DOM on those same ticks. These snapshots are read-only. A `navigationResult: true` with `drawerTab` still on the previous tab means the click did not stick.
 
+## 6b. Organization drag parks the live button; do not keep a second tab control
+
+Live-verified 2026-11-01: dragging Lorebook to the second drawer and back left two Lorebook buttons in the main strip. The drag's `parkSource` moves the secondary button into `sidebar-ux-tab-list-main` before `unassignFromSecondary`. That node is `mirror=false` with `data-canvas-organization` set to the tab key. `removeSecondaryTabButton` used to look only in the second drawer, and the main-strip sweep used to keep any node with `data-canvas-organization`. The next render then created a fresh mirror button beside the parked one. The host button in `_tabList` is the normal hidden twin, not the duplicate.
+
+**Rule:** a `button[data-tab-id]` in the main strip that is not `sidebar-ux-main-tab-mirror-btn` is a leftover and must be removed, even if it carries `data-canvas-organization`. That marker protects folder and divider nodes only. Do not remove the mirror button or the host sidebar button.
+
 ## 7. Boot restore placement: the open path's loop is not enough
 
 `openSecondarySidebar` bails when the drawer is **already open** (`BAIL already-open`) — the re-assignment loop that places restored secondary tabs lives after the open. With `secondary.open: true` at boot, restored tabs stayed visible in the main drawer and the secondary was empty until the first move (`setOrder:secondary-not-ready`).

@@ -6,6 +6,7 @@
 // preserve their persistent root; built-in tabs (Characters, History) use
 // the display-toggle path directly.
 
+import { isDebug } from '../debug/log'
 import { drawerObserver, keyForTabShape, type ObservedTab } from './drawer-observer'
 import {
   showSecondaryTab as showSecondaryTabDisplay,
@@ -13,6 +14,7 @@ import {
   removeSecondaryTabButton,
   findMainTabButton,
   hideMainTabButton,
+  logTabButtonCensus,
   showMainTabButton,
   clearSecondaryTabButtonActive,
   updateDrawerTabVisibility,
@@ -1132,6 +1134,7 @@ export async function assignToSecondary(
   } else {
     await assignBuiltInTabToSecondary(ctx)
   }
+  scheduleTabCensus(`assign:${tab.tabId}`)
 }
 
 /**
@@ -1368,6 +1371,14 @@ export async function unassignFromSecondary(tabId: string): Promise<void> {
     updateDrawerTabVisibility()
   }
   // Persist via the owned model; no-op persistLayout was retired.
+  scheduleTabCensus(`unassign:${tabId}`)
+}
+
+function scheduleTabCensus(tag: string): void {
+  logTabButtonCensus(tag, { always: true })
+  if (!isDebug() || typeof window === 'undefined') return
+  // Host React can insert a second button after the location write settles.
+  window.setTimeout(() => logTabButtonCensus(`${tag}:300ms`, { always: true }), 300)
 }
 
 /**

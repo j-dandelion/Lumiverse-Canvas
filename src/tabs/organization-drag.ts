@@ -513,6 +513,7 @@ function makeSession(source: HTMLElement, id: string, item: OrganizationItem, fr
           // Commit notifications can coalesce with the temporary DOM moves;
           // explicitly reconcile once the organization transaction completes.
           void import('./folder-ui').then(module => module.renderFolders())
+          void import('./buttons').then(m => m.logTabButtonCensus('org-drag-commit', { always: true }))
         }
       }
     })
