@@ -423,3 +423,7 @@ before `navigateHostTab`'s click and store writes, and before the mirror / OS
 early return. An aria-hidden folder anchor has no preload props; if every
 host button for that id is an anchor, the relay no-ops. Do not paper over a
 remaining flash by hiding `DrawerPanelLoading`.
+
+**Live-verified** (common strip, after `f1557f1`): the first open of a built-in
+no longer flashes `DrawerPanelLoading`. The folder-anchor gap above was not
+part of that check.

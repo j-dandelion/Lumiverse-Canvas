@@ -18,7 +18,7 @@ Documentation for the Canvas extension codebase, optimized for coding agents. St
 
 12. **[compatibility.md](compatibility.md)** — Canvas branch targets, paired previews, task branch bases, and promotion rules
 
-**[pitfalls.md](pitfalls.md)** — Cross-cutting traps: TabKey vs liveId dual-keying, mirror active-key rules, placement-first flow, boot restore placement, drawer-location/motion traps, host NO-GOs. **Read this before touching tab moves, the main-mirror, restore, or drawer motion.**
+**[pitfalls.md](pitfalls.md)** — Cross-cutting traps: TabKey vs liveId dual-keying, mirror active-key rules, placement-first flow, boot restore placement, drawer-location/motion traps, host NO-GOs, first-open panel warmup. **Read this before touching tab moves, the main-mirror, restore, drawer motion, or tab activation.**
 
 ## Quick Reference
 
@@ -56,6 +56,7 @@ Documentation for the Canvas extension codebase, optimized for coding agents. St
 - `src/sidebar/tab-position.ts` — the single strip-geometry writer: pin host chrome (`data-strip-axis`/`data-strip-edge`, zone split), list chrome + clear, spacer sync
 - `src/sidebar/main-tab-pin.ts` — main-mirror pin: exclusive active key, `userPicked` guard, neighbor handoff
 - `src/tabs/assignment.ts` — owned-model facade (TabKey-keyed)
+- `src/tabs/host-preload.ts` — code-only warmup of a built-in panel chunk before the first open (relays the host button's preload props; never mounts the panel). See [pitfalls.md](pitfalls.md) §33
 - `src/sidebar/chrome-sides.ts` — pure resolution of the chrome-location settings against the live main side + dual state
 - `src/sidebar/settings-dock.ts` — Options (Settings gear) location: hides the main mirror gear, clones it into the shared secondary dock, collapses empty docks
 - `src/os/chrome-locations.ts` — unified `reconcileChromeLocations()` fan-out (Options gear + Start sides + the `sidebar-ux-start-edge-inner` root class)

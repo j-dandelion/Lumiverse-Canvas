@@ -130,7 +130,7 @@ pointerenter / pointerdown / focus so the first open skips `DrawerPanelLoading`.
 Canvas buttons are not those host buttons. `tabs/host-preload.ts` relays the
 host props (code-only — never `getBuiltInTabRoot`) from mirror, secondary, and
 Start-menu intent, and `navigateHostTab` preloads before it clicks or writes
-the store. See [pitfalls.md](pitfalls.md) §33.
+the store. Live-verified on the common strip. See [pitfalls.md](pitfalls.md) §33.
 
 ### Mirror active-key rules (taskbar mode)
 

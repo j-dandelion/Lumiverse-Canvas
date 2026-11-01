@@ -19,7 +19,7 @@
 import { getFiberFromElement } from '../dom/fiber'
 import { getMainSidebar } from '../dom/lumiverse'
 
-export type HostDrawerTabIntent = 'enter' | 'leave' | 'down' | 'focus' | 'blur'
+type HostDrawerTabIntent = 'enter' | 'leave' | 'down' | 'focus' | 'blur'
 
 const PROP: Record<HostDrawerTabIntent, string> = {
   enter: 'onPointerEnter',
@@ -107,7 +107,7 @@ export function preloadHostDrawerTab(tabId: string, preferred?: Element | null):
   warmFirst(tabId, 'down', preferred)
 }
 
-export function warmHostDrawerTab(tabId: string, intent: HostDrawerTabIntent, preferred?: Element | null): void {
+function warmHostDrawerTab(tabId: string, intent: HostDrawerTabIntent, preferred?: Element | null): void {
   warmFirst(tabId, intent, preferred)
 }
 
