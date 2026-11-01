@@ -246,7 +246,7 @@ function getBackendCtx() {
 function setBackendCtx(ctx) {
   _backendCtx = ctx;
 }
-var _backendCtx = null, CANVAS_VERSION = "2.0.1";
+var _backendCtx = null, CANVAS_VERSION = "2.1.0";
 
 // src/debug/log.ts
 function setDebug(value) {
@@ -5132,7 +5132,7 @@ function ConfigureOrganization(props) {
                         "aria-label": `${item.children.length} tabs`,
                         children: item.children.length
                       }),
-                      more(id, item.type === "folder" ? item.name : item.label || "divider")
+                      more(id, item.name)
                     ]
                   }),
                   actions(id, index, undefined, item),
