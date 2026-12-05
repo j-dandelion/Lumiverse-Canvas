@@ -14,7 +14,7 @@
 // menu item creation, positioning, and event handlers from the tab button
 // management logic.
 
-import { relocateOrganizationItem } from '../core/organization'
+import { itemId, relocateOrganizationItem } from '../core/organization'
 import type { Side } from '../core/model'
 import { getTabSidebar } from '../tabs/assignment'
 import { getHost, getModel, dispatchMoveByLiveId, placementFirstMoveByLiveId } from '../recon/dispatch'
@@ -271,7 +271,15 @@ function createAssignmentContextMenuItem(label: string, onClick: () => void, opt
 }
 
 /** Organization menus identify real containers, never fabricated tab IDs. */
-export function showOrganizationMenu(x: number, y: number, side: Side, id: string, originatingTarget?: HTMLElement): void {
+export function showOrganizationMenu(x: number, y: number, clickedSide: Side, id: string, originatingTarget?: HTMLElement): void {
+  // Read the side from the model, not from the strip node's closure: a folder
+  // or divider node created on one side keeps its listener after the item is
+  // moved, so the captured side can be stale ("Move to main drawer" shown on
+  // a folder that is already in the main drawer).
+  const live = getModel()?.organization
+  const side: Side = live?.primary.some(item => itemId(item) === id) ? 'primary'
+    : live?.secondary.some(item => itemId(item) === id) ? 'secondary'
+    : clickedSide
   hideAssignmentMenu()
   _contextMenu = createAssignmentContextMenu(); document.body.appendChild(_contextMenu)
   _contextMenu.appendChild(createAssignmentContextMenuItem('Configure tabs', () => { void import('./configure-modal').then(m => m.openConfigureTabsModal(id.replace(/^(folder|divider):/, ''))) }))
