@@ -1,13 +1,14 @@
 import type { Side } from '../core/model'
 import { browserVisible, folderFor, folderContaining, itemId, organizationFor, type Folder } from '../core/organization'
 import { dispatch, dispatchBatch, getHost, getModel, onModelChanged } from '../recon/dispatch'
-import { getMainMirrorPanel, getMainMirrorTabList, openCanvasMainDrawer } from '../sidebar/main-mirror-drawer'
-import { getSecondaryPanel, getSecondaryTabList, openSecondarySidebar } from '../sidebar/secondary'
+import { closeCanvasMainDrawer, getMainMirrorPanel, getMainMirrorTabList, isCanvasMainOpen, openCanvasMainDrawer } from '../sidebar/main-mirror-drawer'
+import { closeSecondarySidebar, getSecondaryPanel, getSecondaryTabList, isSecondarySidebarOpen, openSecondarySidebar } from '../sidebar/secondary'
 import { DRAWER_SHELL_CREATED_EVENT } from '../sidebar/drawer-shell'
 import { getFullCatalog } from './configure-catalog'
 import { BUILTIN_ICON_SVGS } from './builtin-icons'
 import { isShowTabLabels } from '../sidebar/drawer-sync'
-import { getSettings, isOsModeEnabled } from '../settings/state'
+import { getSettings, isOsModeEnabled, isTaskbarModeEnabled } from '../settings/state'
+import { isMobileViewport } from '../sidebar/mobile-exclusion'
 import { isGhostPresentationPending } from './ghost-presentation'
 import { folderIconSvg } from './folder-icons'
 import { observeExplicitHostNavigation } from './host-navigation'
@@ -72,6 +73,23 @@ export async function browseFolder(side: Side, id: string): Promise<void> {
   if (!isLifecycleCurrent(generation)) return
   if (side === 'primary') openCanvasMainDrawer(); else openSecondarySidebar()
   renderFolders()
+}
+/**
+ * Folder button click. Clicking the folder that is already open in its
+ * drawer closes the drawer, the same toggle a tab button has; any other
+ * click browses the folder. Mobile keeps the tab buttons' rule: tap-close
+ * only with the pinned taskbar strip, which keeps the drawer reopenable.
+ */
+export function toggleFolder(side: Side, id: string): Promise<void> {
+  const model = getModel()
+  const open = side === 'primary' ? isCanvasMainOpen() : isSecondarySidebarOpen()
+  const showing = !!model && model.folderBrowser?.[side] === id
+  if (open && showing && !isOsModeEnabled() && (!isMobileViewport() || isTaskbarModeEnabled())) {
+    if (side === 'primary') closeCanvasMainDrawer(); else closeSecondarySidebar()
+    renderFolders()
+    return Promise.resolve()
+  }
+  return browseFolder(side, id)
 }
 export async function launchFolderChild(key: string, side: Side): Promise<void> {
   const generation = currentLifecycleGeneration()
@@ -141,7 +159,7 @@ export function renderOrganizationStrip(side: Side): void {
       node = document.createElement(item.type === 'folder' ? 'button' : 'div'); node.setAttribute('data-canvas-organization', id)
       if (item.type === 'folder') {
         const button = node as HTMLButtonElement; button.type = 'button'
-        button.addEventListener('click', ev => { ev.stopPropagation(); void browseFolder(side, item.id) })
+        button.addEventListener('click', ev => { ev.stopPropagation(); void toggleFolder(side, item.id) })
         button.addEventListener('contextmenu', ev => { ev.preventDefault(); ev.stopPropagation(); void import('./tab-context-menu').then(m => m.showOrganizationMenu(ev.clientX, ev.clientY, side, id, button)) })
         wireLongPress(button)
       } else {

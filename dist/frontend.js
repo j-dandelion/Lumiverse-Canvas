@@ -16381,6 +16381,20 @@ async function browseFolder(side, id) {
     openSecondarySidebar();
   renderFolders();
 }
+function toggleFolder(side, id) {
+  const model = getModel();
+  const open = side === "primary" ? isCanvasMainOpen() : isSecondarySidebarOpen();
+  const showing = !!model && model.folderBrowser?.[side] === id;
+  if (open && showing && !isOsModeEnabled() && (!isMobileViewport() || isTaskbarModeEnabled())) {
+    if (side === "primary")
+      closeCanvasMainDrawer();
+    else
+      closeSecondarySidebar();
+    renderFolders();
+    return Promise.resolve();
+  }
+  return browseFolder(side, id);
+}
 async function launchFolderChild(key, side) {
   const generation = currentLifecycleGeneration();
   const host = getHost(), model = getModel(), live = host?.resolve(key);
@@ -16468,7 +16482,7 @@ function renderOrganizationStrip(side) {
         button.type = "button";
         button.addEventListener("click", (ev) => {
           ev.stopPropagation();
-          browseFolder(side, item.id);
+          toggleFolder(side, item.id);
         });
         button.addEventListener("contextmenu", (ev) => {
           ev.preventDefault();
@@ -16765,6 +16779,7 @@ var init_folder_ui = __esm(() => {
   init_builtin_icons();
   init_drawer_sync();
   init_state();
+  init_mobile_exclusion();
   init_ghost_presentation();
   init_folder_icons();
   init_host_navigation();
