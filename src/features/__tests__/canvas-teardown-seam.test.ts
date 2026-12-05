@@ -215,3 +215,6 @@ const stubWindow: any = {
 
 console.log(`PASS: ${passed}`)
 if (failed > 0) { console.error(`FAILED: ${failed}`); process.exit(1) }
+
+// Module scope: keeps this file's top-level names out of the global script scope.
+export {}

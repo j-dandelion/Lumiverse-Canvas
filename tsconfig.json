@@ -10,7 +10,7 @@
     "jsxImportSource": "preact",
     "outDir": "dist",
     "rootDir": "src",
-    "types": ["node"]
+    "types": ["node", "bun"]
   },
   "include": ["src"]
 }

@@ -107,3 +107,5 @@ const { setActiveSecondaryTabId, getActiveSecondaryTabId } = await import('../ac
 
 if (failed > 0) { console.error(`FAILED: ${failed}`); process.exitCode = 1 }
 console.log(`PASS: ${passed}`)
+// Module scope: keeps this file's top-level names out of the global script scope.
+export {}

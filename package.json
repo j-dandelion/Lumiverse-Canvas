@@ -10,10 +10,11 @@
     "test": "bash scripts/test-runner.sh"
   },
   "dependencies": {
-    "lumiverse-spindle-types": "^0.5.24",
+    "lumiverse-spindle-types": "^0.6.84",
     "preact": "^10.29.2"
   },
   "devDependencies": {
+    "@types/bun": "^1.4.5",
     "@types/node": "^25.9.2"
   }
 }
