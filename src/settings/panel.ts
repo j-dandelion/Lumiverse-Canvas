@@ -741,7 +741,13 @@ function buildSettingsPanelDOM(): { root: HTMLElement; refresh: () => void } {
     // so a slower earlier click cannot overwrite a later one's write.
     const seq = ++selectModeSeq
     void (async () => {
-      if (mode === effectiveMode()) {
+      // Top/Bottom force the Taskbar chrome on, so its tile already shows
+      // selected there. Clicking it is still a deliberate choice for Sides:
+      // record it, or switching back to Sides restores the old pick.
+      const prefs = getSettings().sidesChromePrefs
+      const taskbarForSides = mode === 'taskbar' && isHorizontalStrip()
+        && !(prefs?.taskbarMode && prefs?.moveControlsToOuterEdge)
+      if (mode === effectiveMode() && !taskbarForSides) {
         if (mode !== 'vanilla') return
         // Stale taskbarMode with the outer-edge toggle off derives as Vanilla;
         // clicking Vanilla must still clear it or re-enabling the edge
@@ -787,7 +793,16 @@ function buildSettingsPanelDOM(): { root: HTMLElement; refresh: () => void } {
         if (wasOs) setOsConfigureWillRestore(willRestore)
         // One combined patch: the sidesChromePrefs record branch runs before
         // the OS-disable restore, so the explicit taskbar pair survives.
-        setSettings({ osMode: false, taskbarMode: true, moveControlsToOuterEdge: true })
+        setSettings({
+          osMode: false,
+          taskbarMode: true,
+          moveControlsToOuterEdge: true,
+          // On Top/Bottom the record branch in setSettings only runs on
+          // Sides, so carry the explicit pick for the Sides restore here.
+          ...(isHorizontalStrip()
+            ? { sidesChromePrefs: { taskbarMode: true, moveControlsToOuterEdge: true } }
+            : {}),
+        })
         return
       }
       // Vanilla: auto-return a Top/Bottom layout to Sides (D5) and clear all

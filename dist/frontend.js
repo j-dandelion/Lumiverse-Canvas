@@ -27690,7 +27690,9 @@ function buildSettingsPanelDOM() {
   const selectMode = (mode) => {
     const seq = ++selectModeSeq;
     (async () => {
-      if (mode === effectiveMode()) {
+      const prefs = getSettings().sidesChromePrefs;
+      const taskbarForSides = mode === "taskbar" && isHorizontalStrip() && !(prefs?.taskbarMode && prefs?.moveControlsToOuterEdge);
+      if (mode === effectiveMode() && !taskbarForSides) {
         if (mode !== "vanilla")
           return;
         if (!getSettings().taskbarMode)
@@ -27730,7 +27732,12 @@ function buildSettingsPanelDOM() {
       if (mode === "taskbar") {
         if (wasOs)
           setOsConfigureWillRestore(willRestore);
-        setSettings({ osMode: false, taskbarMode: true, moveControlsToOuterEdge: true });
+        setSettings({
+          osMode: false,
+          taskbarMode: true,
+          moveControlsToOuterEdge: true,
+          ...isHorizontalStrip() ? { sidesChromePrefs: { taskbarMode: true, moveControlsToOuterEdge: true } } : {}
+        });
         return;
       }
       if (wasOs)
