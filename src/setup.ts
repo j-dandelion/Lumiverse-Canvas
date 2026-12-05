@@ -35,6 +35,7 @@ import { sweepCanvasDom } from './lifecycle/dom-sweep'
 import type { SpindleFrontendContext } from 'lumiverse-spindle-types'
 import { clearSettingsPanelContext, mountSettingsPanel } from './settings/panel'
 import { getBackendCtx, setBackendCtx, CANVAS_VERSION } from './persist/backend-ctx'
+import { startTrackCheck } from './compat/track-warning'
 import { applyMainDrawer } from './layout/main-restore'
 import { flushPendingSaves, cancelLayoutSave, cancelLoadSavedLayout } from './persist/layout-load'
 import { loadLayoutFromDisk, armLayoutRepo, setLayoutRepoBackendCtx, disarmLayoutRepo, bindLayoutSaveResultBridge } from './persist/layout-repo'
@@ -116,6 +117,8 @@ export function setup(ctx: SpindleFrontendContext) {
   const unsubLayoutSaveResults = bindLayoutSaveResultBridge()
   const unsubSettingsSaveResults = bindSettingsSaveResultBridge()
   registerCleanup(() => { unsubLayoutSaveResults(); unsubSettingsSaveResults() })
+  // Warn when this Canvas build runs against the other Lumiverse branch.
+  registerCleanup(startTrackCheck(ctx))
   // Host never assigns window.spindle — wire the setup context so
   // getHostBridge() can reach ui / containers (built-in tab moves).
   setHostBridgeContext(ctx)

@@ -390,6 +390,24 @@ spindle.onFrontendMessage(async (payload: any, rawUserId?: unknown) => {
     const status = result.status
     pblog('ipc LAYOUT_DATA', status)
     reply({ type: 'LAYOUT_DATA', result })
+  } else if (payload.type === 'GET_HOST_VERSION') {
+    // Lumiverse's branch and version, for the wrong-branch warning.
+    let info: unknown = null
+    try {
+      info = await (spindle as any).version?.getInfo?.()
+    } catch (err) {
+      if (DEBUG) spindle.log.warn(`[SidebarUX] version.getInfo failed: ${String(err)}`)
+    }
+    reply({ type: 'HOST_VERSION', info })
+  } else if (payload.type === 'SHOW_TRACK_WARNING') {
+    const message = typeof payload.message === 'string' ? payload.message : ''
+    if (message) {
+      ;(spindle as any).toast?.warning?.(message, {
+        title: 'Wrong Lumiverse branch',
+        duration: 30_000,
+        ...(userId ? { userId } : {}),
+      })
+    }
   } else if (payload.type === 'LOAD_SETTINGS') {
     pblog('ipc LOAD_SETTINGS')
     await ensureSeeded(userId, store)
