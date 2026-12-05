@@ -443,6 +443,9 @@ function getMainDrawerWidth() {
 function setHostBridgeContext(ctx) {
   _setupCtx = ctx;
 }
+function getHostBridgeContext() {
+  return _setupCtx;
+}
 function resolveCtx() {
   if (_setupCtx)
     return _setupCtx;
@@ -4214,7 +4217,7 @@ var init_host_settings = __esm(() => {
   init_store();
 });
 
-// node_modules/.pnpm/preact@10.29.2/node_modules/preact/dist/preact.module.js
+// node_modules/preact/dist/preact.module.js
 function m(n, l) {
   for (var u in l)
     n[u] = l[u];
@@ -4516,7 +4519,7 @@ var init_preact_module = __esm(() => {
   }, H.__r = 0, f = Math.random().toString(8), c = "__d" + f, a = "__a" + f, s = /(PointerCapture)$|Capture$/i, h = 0, p = V(false), v = V(true), y = 0;
 });
 
-// node_modules/.pnpm/preact@10.29.2/node_modules/preact/hooks/dist/hooks.module.js
+// node_modules/preact/hooks/dist/hooks.module.js
 function p2(n, t) {
   c2.__h && c2.__h(r2, n, o2 || t), o2 = 0;
   var u = r2.__H || (r2.__H = { __: [], __h: [] });
@@ -4738,7 +4741,32 @@ var init_folder_icons = __esm(() => {
   allowedAttrs = new Set(["d", "points", "cx", "cy", "r", "x", "y", "x1", "y1", "x2", "y2", "width", "height", "rx", "ry", "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "fill-rule", "clip-rule", "opacity", "fill-opacity", "stroke-opacity"]);
 });
 
-// node_modules/.pnpm/preact@10.29.2/node_modules/preact/jsx-runtime/dist/jsxRuntime.module.js
+// src/dom/new-id.ts
+function newOrganizationId() {
+  const ctx = getHostBridgeContext();
+  try {
+    const id = ctx?.uuid?.v4?.();
+    if (typeof id === "string" && id)
+      return id;
+  } catch {}
+  return uuidV4FromRandomValues();
+}
+function uuidV4FromRandomValues() {
+  const bytes = new Uint8Array(16);
+  const c = globalThis.crypto;
+  if (c?.getRandomValues)
+    c.getRandomValues(bytes);
+  else
+    for (let i = 0;i < 16; i++)
+      bytes[i] = Math.floor(Math.random() * 256);
+  bytes[6] = bytes[6] & 15 | 64;
+  bytes[8] = bytes[8] & 63 | 128;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+var init_new_id = () => {};
+
+// node_modules/preact/jsx-runtime/dist/jsxRuntime.module.js
 function u3(e, t, n, o, i, u) {
   t || (t = {});
   var a, c, p = t;
@@ -4847,7 +4875,7 @@ function ConfigureOrganization(props) {
     });
   };
   const create = (type) => {
-    const id = crypto.randomUUID();
+    const id = newOrganizationId();
     const item = type === "folder" ? { type, id, name: "Folder", icon: "folder", view: "list", children: [] } : { type, id };
     if (type === "folder")
       setExpanded(new Set([...expanded, id]));
@@ -5291,6 +5319,7 @@ var init_configure_organization = __esm(() => {
   init_state();
   init_dispatch();
   init_folder_icons();
+  init_new_id();
   init_jsxRuntime_module();
 });
 
