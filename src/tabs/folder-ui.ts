@@ -14,6 +14,7 @@ import { folderIconSvg } from './folder-icons'
 import { observeExplicitHostNavigation } from './host-navigation'
 import { installOrganizationDrag, isOrganizationDragActive } from './organization-drag'
 import { currentLifecycleGeneration, isLifecycleCurrent } from '../lifecycle/instance'
+import { commandDrawerOpen } from '../os/drawer-command'
 
 let stop: (() => void) | null = null
 let observer: MutationObserver | null = null
@@ -79,12 +80,30 @@ export async function browseFolder(side: Side, id: string): Promise<void> {
  * drawer closes the drawer, the same toggle a tab button has; any other
  * click browses the folder. Mobile keeps the tab buttons' rule: tap-close
  * only with the pinned taskbar strip, which keeps the drawer reopenable.
+ * OS mode collapses the drawer the way minimizing its window does.
  */
 export function toggleFolder(side: Side, id: string): Promise<void> {
   const model = getModel()
-  const open = side === 'primary' ? isCanvasMainOpen() : isSecondarySidebarOpen()
+  // Both the shell and the model must say open: after a refresh the shell
+  // can report open while the drawer is not on screen, and closing it then
+  // looks like a click that did nothing.
+  const open = !!model?.drawers[side].open
+    && (side === 'primary' ? isCanvasMainOpen() : isSecondarySidebarOpen())
   const showing = !!model && model.folderBrowser?.[side] === id
-  if (open && showing && !isOsModeEnabled() && (!isMobileViewport() || isTaskbarModeEnabled())) {
+  if (isOsModeEnabled()) {
+    // OS mode: same as a strip click on the displayed window, which
+    // minimizes it, i.e. collapses the drawer (os/actions.ts).
+    if (open && showing) {
+      const generation = currentLifecycleGeneration()
+      return dispatchBatch([{ t: 'setDrawer', side, open: false }]).then(() => {
+        if (!isLifecycleCurrent(generation)) return
+        commandDrawerOpen(side, false)
+        renderFolders()
+      })
+    }
+    return browseFolder(side, id)
+  }
+  if (open && showing && (!isMobileViewport() || isTaskbarModeEnabled())) {
     if (side === 'primary') closeCanvasMainDrawer(); else closeSecondarySidebar()
     renderFolders()
     return Promise.resolve()

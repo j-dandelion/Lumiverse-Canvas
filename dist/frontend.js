@@ -16586,9 +16586,21 @@ async function browseFolder(side, id) {
 }
 function toggleFolder(side, id) {
   const model = getModel();
-  const open = side === "primary" ? isCanvasMainOpen() : isSecondarySidebarOpen();
+  const open = !!model?.drawers[side].open && (side === "primary" ? isCanvasMainOpen() : isSecondarySidebarOpen());
   const showing = !!model && model.folderBrowser?.[side] === id;
-  if (open && showing && !isOsModeEnabled() && (!isMobileViewport() || isTaskbarModeEnabled())) {
+  if (isOsModeEnabled()) {
+    if (open && showing) {
+      const generation = currentLifecycleGeneration();
+      return dispatchBatch([{ t: "setDrawer", side, open: false }]).then(() => {
+        if (!isLifecycleCurrent(generation))
+          return;
+        commandDrawerOpen(side, false);
+        renderFolders();
+      });
+    }
+    return browseFolder(side, id);
+  }
+  if (open && showing && (!isMobileViewport() || isTaskbarModeEnabled())) {
     if (side === "primary")
       closeCanvasMainDrawer();
     else
