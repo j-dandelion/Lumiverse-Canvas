@@ -29,9 +29,8 @@ import {
   clearSelection,
   isSelectModeActive,
   type SelectionResult,
+  SELECTOR_MESSAGE_ROW,
 } from './selection'
-
-const SELECTOR_MESSAGE_ROW = '[data-component="BubbleMessage"]'
 
 const SELECT_ARG_KEYWORDS = ['all', 'clear']
 

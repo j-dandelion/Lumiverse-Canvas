@@ -25188,7 +25188,7 @@ async function selectByVisualIndices(indices) {
   }
   return { matched: matchedIndices.size, unreadable, missingIndices };
 }
-var SELECTOR_SELECT_TOGGLE = 'button[class*="toolbarBtn"]', SELECTOR_MESSAGE_ROW = '[data-component="BubbleMessage"]', SELECT_MODE_ATTR = "data-select-mode";
+var SELECTOR_SELECT_TOGGLE = 'button[class*="toolbarBtn"]', SELECTOR_MESSAGE_ROW = '[data-component="BubbleMessage"], [data-component="MinimalMessage"]', SELECT_MODE_ATTR = "data-select-mode";
 var init_selection = __esm(() => {
   init_extract();
   init_log();
@@ -25245,7 +25245,7 @@ function makeSelectCommands() {
 }
 async function handleAll(ctx) {
   const indices = new Set;
-  const rows = document.querySelectorAll(SELECTOR_MESSAGE_ROW2);
+  const rows = document.querySelectorAll(SELECTOR_MESSAGE_ROW);
   for (const row of Array.from(rows)) {
     const idx = readIndexInChat(row);
     if (idx !== null)
@@ -25292,7 +25292,7 @@ function toastResult(ctx, result, fallback) {
     ctx.toast("success", fallback ?? `Selected ${matched} messages`);
   }
 }
-var SELECTOR_MESSAGE_ROW2 = '[data-component="BubbleMessage"]', SELECT_ARG_KEYWORDS;
+var SELECT_ARG_KEYWORDS;
 var init_select = __esm(() => {
   init_extract();
   init_selection();
