@@ -9,7 +9,7 @@ Convenient tweaks and shortcuts to enhance your Lumiverse UI! More at your finge
 
 ## Features included so far
 - **Drag to resize panels**: Drag sidebar/drawer panel edges to resize them
-- **Center the chat in the visible area**: Prevent panels from covering chat
+- **Smoother chat centering**: Keep the chat smoothly centered as drawers open and close, in sync with Lumiverse's "Center chat when the sidebar is open"
 - **Second drawer**: Add a second sidebar drawer, move tabs between drawers freely (right click tab -> click move, or enable drag and drop in Canvas settings)
 - **Tabs along screen edge**: Move tab buttons to the other side of the drawer panel
 - **Taskbar mode**: *pin* the tab buttons along the screen edge - only the panel opens and closes (slide on Sides, a rail bloom on Top/Bottom). This means you can open a specific tab at any time without opening the drawer first

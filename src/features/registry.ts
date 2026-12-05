@@ -29,7 +29,7 @@
 
 import type { SpindleFrontendContext } from 'lumiverse-spindle-types'
 import type { FullCanvasSettings } from '../settings/state'
-import { getSettings, getLastLoadedLayout, getDualLayoutSlot, isDragAndDropDrawerTabsEnabled, isTaskbarModeEnabled, isOsModeEnabled } from '../settings/state'
+import { getSettings, setSettings, getLastLoadedLayout, getDualLayoutSlot, isDragAndDropDrawerTabsEnabled, isTaskbarModeEnabled, isOsModeEnabled } from '../settings/state'
 import { installTabListDnd, tearDownTabListDnd } from '../tabs/tab-list-dnd'
 import { setDebug, dlog, dwarn } from '../debug/log'
 import { applyOsModeChange, syncOsMobileDrawerMode } from '../os/os-mode'
@@ -40,6 +40,8 @@ import { activateChromeLocations, reconcileChromeLocations, teardownChromeLocati
 import { cancelAllWrapperAnimations } from '../sidebar/animation'
 import { installDebugEscapeHatch } from '../debug/fiber-scan'
 import { injectReflowStyles, startReflowObserver, updateChatReflow, clearChatMargins, clearWelcomeReflow } from '../chat/reflow'
+import { createHostCenterSync, type HostCenterSync } from '../chat/host-center-sync'
+import { readHostCenterChatWithSidebar, writeHostCenterChatWithSidebar, subscribeHostCenterChatWithSidebar } from '../dom/host-settings'
 import { registerCleanup } from '../sidebar/cleanup'
 import { getMainDrawer } from '../dom/lumiverse'
 import { injectStyles } from '../debug/styles'
@@ -160,9 +162,27 @@ const debugFeature: CanvasFeature = {
  *  the global cleanup registry so extension disable still tears
  *  down a runtime-mounted observer. */
 let _chatReflowTeardown: (() => void) | null = null
+let _hostCenterSync: HostCenterSync | null = null
+function hostCenterSync(): HostCenterSync {
+  _hostCenterSync ??= createHostCenterSync({
+    readHost: readHostCenterChatWithSidebar,
+    writeHost: (v) => { void writeHostCenterChatWithSidebar(v) },
+    subscribeHost: subscribeHostCenterChatWithSidebar,
+    getSettings,
+    setSettings: (patch) => setSettings(patch),
+  })
+  return _hostCenterSync
+}
 const chatReflowFeature: CanvasFeature = {
   id: 'chatReflow',
+  // Mounts even while off: the host watcher must run so turning Lumiverse's
+  // "Center chat when the sidebar is open" back on can restore it.
+  unconditional: true,
   mount() {
+    const sync = hostCenterSync()
+    const stopSync = sync.start()
+    // Disable: put Lumiverse's setting back to its pre-Canvas value.
+    registerCleanup(() => { stopSync(); sync.revertHostForTeardown(); _hostCenterSync = null })
     if (!getSettings().chatReflow) return
     if (_chatReflowTeardown) return _chatReflowTeardown
     _chatReflowTeardown = startReflowObserver()
@@ -170,6 +190,7 @@ const chatReflowFeature: CanvasFeature = {
   },
   apply(prev, next) {
     if (prev.chatReflow === next.chatReflow) return
+    hostCenterSync().onCanvasChange(!!prev.chatReflow, !!next.chatReflow)
     if (next.chatReflow) {
       // Off → on at runtime. mount() was skipped at boot (setting
       // was falsy then), so the observer is not yet attached.

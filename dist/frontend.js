@@ -143,6 +143,10 @@ function normalizeCanvasSettingsFields(s) {
       out = { ...out, osChromePrefs: null };
     }
   }
+  for (const key of ["hostCenterChatBeforeReflow", "chatReflowBeforeHostCenterOff"]) {
+    if (typeof out[key] !== "boolean" && out[key] !== null)
+      out = { ...out, [key]: null };
+  }
   if (typeof out.osForcedSingleDrawer !== "boolean") {
     out = { ...out, osForcedSingleDrawer: false };
   }
@@ -227,6 +231,8 @@ var init_types = __esm(() => {
     drawerShadowsDesktop: true,
     drawerShadowsMobile: false,
     chatReflow: true,
+    hostCenterChatBeforeReflow: null,
+    chatReflowBeforeHostCenterOff: null,
     welcomeReflow: true,
     slashCommandsEnabled: true,
     persistDrawerOpenState: true,
@@ -4207,14 +4213,48 @@ function isHostDrawerSettingsWritable() {
   findHostSettings();
   return _cachedSetSetting !== null;
 }
-var _cachedDrawerSettings = null, _cachedSetSetting = null, _cacheTimestamp = 0, CACHE_TTL_MS = 3000, _testSetSetting = null, _settingsApiFetch = null;
+function readHostCenterChatWithSidebar() {
+  const v = findHostStoreApi()?.getState?.()?.[CENTER_CHAT_KEY];
+  return typeof v === "boolean" ? v : null;
+}
+async function writeHostCenterChatWithSidebar(value) {
+  if (callHostStoreAction("setSetting", CENTER_CHAT_KEY, value))
+    return true;
+  try {
+    const doFetch = _settingsApiFetch ?? ((url, init) => fetch(url, init));
+    const res = await doFetch(`/api/v1/settings/${CENTER_CHAT_KEY}`, {
+      method: "PUT",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ value })
+    });
+    return res.ok;
+  } catch (err) {
+    dlog("writeHostCenterChatWithSidebar: failed", String(err));
+    return false;
+  }
+}
+function subscribeHostCenterChatWithSidebar(onChange) {
+  const api = findHostStoreApi();
+  if (!api?.subscribe)
+    return () => {};
+  let last = readHostCenterChatWithSidebar();
+  return api.subscribe((state) => {
+    const v = state?.[CENTER_CHAT_KEY];
+    if (typeof v !== "boolean" || v === last)
+      return;
+    last = v;
+    onChange(v);
+  });
+}
+var _cachedDrawerSettings = null, _cachedSetSetting = null, _cacheTimestamp = 0, CACHE_TTL_MS = 3000, _testSetSetting = null, _settingsApiFetch = null, CENTER_CHAT_KEY = "centerChatWithSidebar";
 var init_host_settings = __esm(() => {
   init_fiber();
   init_log();
   init_store();
 });
 
-// node_modules/.pnpm/preact@10.29.2/node_modules/preact/dist/preact.module.js
+// node_modules/preact/dist/preact.module.js
 function m(n, l) {
   for (var u in l)
     n[u] = l[u];
@@ -4516,7 +4556,7 @@ var init_preact_module = __esm(() => {
   }, H.__r = 0, f = Math.random().toString(8), c = "__d" + f, a = "__a" + f, s = /(PointerCapture)$|Capture$/i, h = 0, p = V(false), v = V(true), y = 0;
 });
 
-// node_modules/.pnpm/preact@10.29.2/node_modules/preact/hooks/dist/hooks.module.js
+// node_modules/preact/hooks/dist/hooks.module.js
 function p2(n, t) {
   c2.__h && c2.__h(r2, n, o2 || t), o2 = 0;
   var u = r2.__H || (r2.__H = { __: [], __h: [] });
@@ -4738,7 +4778,7 @@ var init_folder_icons = __esm(() => {
   allowedAttrs = new Set(["d", "points", "cx", "cy", "r", "x", "y", "x1", "y1", "x2", "y2", "width", "height", "rx", "ry", "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "fill-rule", "clip-rule", "opacity", "fill-opacity", "stroke-opacity"]);
 });
 
-// node_modules/.pnpm/preact@10.29.2/node_modules/preact/jsx-runtime/dist/jsxRuntime.module.js
+// node_modules/preact/jsx-runtime/dist/jsxRuntime.module.js
 function u3(e, t, n, o, i, u) {
   t || (t = {});
   var a, c, p = t;
@@ -20311,6 +20351,7 @@ function clearChatMargins() {
   const root = document.documentElement;
   root.style.removeProperty("--sidebar-ux-chat-ml");
   root.style.removeProperty("--sidebar-ux-chat-mr");
+  root.classList.remove(CHAT_REFLOW_CLASS);
   _lastReflowedChat = null;
 }
 function clearWelcomeReflow() {
@@ -20351,7 +20392,7 @@ function applyWelcomeReflow(insets) {
 }
 function injectReflowStyles() {
   injectStyles("sidebar-ux-reflow", `
-    [class*="_chatColumn_"] {
+    html.sidebar-ux-chat-reflow [class*="_chatColumn_"] {
       margin-left: var(--sidebar-ux-chat-ml, 0px) !important;
       margin-right: var(--sidebar-ux-chat-mr, 0px) !important;
       transition: margin 0.35s cubic-bezier(0.4, 0, 0.2, 1) !important;
@@ -20362,13 +20403,13 @@ function injectReflowStyles() {
        load-time layout slide. The attr is set by updateChatReflow's first pass
        for a new chat element and dropped a painted frame later (double rAF),
        so user open/close margins still animate. */
-    [class*="_chatColumn_"][data-canvas-reflow-instant] {
+    html.sidebar-ux-chat-reflow [class*="_chatColumn_"][data-canvas-reflow-instant] {
       transition: none !important;
     }
     /* Top/Bottom: match the 270ms rail bloom (PANEL_OPEN_MS/PANEL_CLOSE_MS) so
        the chat edge settles with the panel instead of lingering. */
-    html.sidebar-ux-location-top [class*="_chatColumn_"],
-    html.sidebar-ux-location-bottom [class*="_chatColumn_"] {
+    html.sidebar-ux-chat-reflow.sidebar-ux-location-top [class*="_chatColumn_"],
+    html.sidebar-ux-chat-reflow.sidebar-ux-location-bottom [class*="_chatColumn_"] {
       transition-duration: 0.27s !important;
     }
     /* Welcome/Landing: same insets, independent setting. The two ID guards are
@@ -20390,7 +20431,7 @@ function injectReflowStyles() {
       transition-duration: 0.27s !important;
     }
     @media (max-width: 600px) {
-      [class*="_chatColumn_"] {
+      html.sidebar-ux-chat-reflow [class*="_chatColumn_"] {
         margin-left: 0 !important;
         margin-right: 0 !important;
         transition: none !important;
@@ -20452,6 +20493,7 @@ function updateChatReflow() {
   }
   const insets = computeContentLaneInsets();
   if (getSettings().chatReflow) {
+    document.documentElement.classList.add(CHAT_REFLOW_CLASS);
     const chat = getChatColumn();
     const instant = !!chat && chat !== _lastReflowedChat;
     if (instant && chat) {
@@ -20533,7 +20575,7 @@ function startReflowObserver() {
     _onMediaChange2 = null;
   };
 }
-var CONTENT_INSET_L_VAR = "--sidebar-ux-content-inset-l", CONTENT_INSET_R_VAR = "--sidebar-ux-content-inset-r", REFLOW_INSTANT_ATTR = "data-canvas-reflow-instant", WELCOME_REFLOW_CLASS = "sidebar-ux-welcome-reflow", _lastReflowedChat = null, _lastReflowedLanding = null, _reflowRaf = null, _mediaQuery2 = null, _onMediaChange2 = null;
+var CONTENT_INSET_L_VAR = "--sidebar-ux-content-inset-l", CONTENT_INSET_R_VAR = "--sidebar-ux-content-inset-r", REFLOW_INSTANT_ATTR = "data-canvas-reflow-instant", WELCOME_REFLOW_CLASS = "sidebar-ux-welcome-reflow", CHAT_REFLOW_CLASS = "sidebar-ux-chat-reflow", _lastReflowedChat = null, _lastReflowedLanding = null, _reflowRaf = null, _mediaQuery2 = null, _onMediaChange2 = null;
 var init_reflow = __esm(() => {
   init_store();
   init_secondary();
@@ -23983,6 +24025,98 @@ var init_fiber_scan = __esm(() => {
   init_fiber();
 });
 
+// src/chat/host-center-sync.ts
+function createHostCenterSync(deps) {
+  const now = deps.now ?? (() => Date.now());
+  const defer = deps.defer ?? ((fn) => queueMicrotask(fn));
+  let pendingEcho = null;
+  let fromHost = false;
+  const writeHost = (value) => {
+    if (deps.readHost() === value)
+      return;
+    pendingEcho = { value, expiresAt: now() + ECHO_MS };
+    deps.writeHost(value);
+  };
+  const setFromHost = (patch) => {
+    fromHost = true;
+    try {
+      deps.setSettings(patch);
+    } finally {
+      fromHost = false;
+    }
+  };
+  const onHostChange = (value) => {
+    if (pendingEcho && pendingEcho.value === value && now() <= pendingEcho.expiresAt) {
+      pendingEcho = null;
+      return;
+    }
+    pendingEcho = null;
+    const s = deps.getSettings();
+    if (!value) {
+      const prior = !!s.chatReflow;
+      setFromHost({
+        chatReflowBeforeHostCenterOff: prior,
+        hostCenterChatBeforeReflow: null,
+        ...prior ? { chatReflow: false } : {}
+      });
+      return;
+    }
+    const restore = s.chatReflowBeforeHostCenterOff;
+    if (typeof restore !== "boolean")
+      return;
+    if (restore && !s.chatReflow) {
+      setFromHost({ chatReflowBeforeHostCenterOff: null, hostCenterChatBeforeReflow: true, chatReflow: true });
+    } else {
+      setFromHost({ chatReflowBeforeHostCenterOff: null });
+    }
+  };
+  return {
+    start() {
+      const stop = deps.subscribeHost(onHostChange);
+      const s = deps.getSettings();
+      const host = deps.readHost();
+      if (s.chatReflow && host !== null) {
+        if (typeof s.hostCenterChatBeforeReflow !== "boolean") {
+          deps.setSettings({ hostCenterChatBeforeReflow: host });
+          writeHost(true);
+        } else if (!host) {
+          if (s.hostCenterChatBeforeReflow === false) {
+            writeHost(true);
+          } else {
+            setFromHost({ chatReflowBeforeHostCenterOff: true, hostCenterChatBeforeReflow: null, chatReflow: false });
+          }
+        }
+      }
+      return stop;
+    },
+    onCanvasChange(prev, next) {
+      if (fromHost || prev === next)
+        return;
+      defer(() => {
+        const s = deps.getSettings();
+        if (s.chatReflow !== next)
+          return;
+        if (next) {
+          const prior = deps.readHost();
+          deps.setSettings({ hostCenterChatBeforeReflow: prior ?? false, chatReflowBeforeHostCenterOff: null });
+          writeHost(true);
+        } else {
+          const prior = s.hostCenterChatBeforeReflow;
+          deps.setSettings({ hostCenterChatBeforeReflow: null, chatReflowBeforeHostCenterOff: null });
+          if (typeof prior === "boolean")
+            writeHost(prior);
+        }
+      });
+    },
+    revertHostForTeardown() {
+      const s = deps.getSettings();
+      if (s.chatReflow && typeof s.hostCenterChatBeforeReflow === "boolean")
+        writeHost(s.hostCenterChatBeforeReflow);
+    }
+  };
+}
+var ECHO_MS = 1500;
+
 // src/slash/registry.ts
 class CommandRegistry {
   commands = new Map;
@@ -26138,6 +26272,18 @@ function mountUnhideVanillaTabs() {
   _unhideVanillaTabsTeardown = teardown;
   return teardown;
 }
+function hostCenterSync() {
+  _hostCenterSync ??= createHostCenterSync({
+    readHost: readHostCenterChatWithSidebar,
+    writeHost: (v) => {
+      writeHostCenterChatWithSidebar(v);
+    },
+    subscribeHost: subscribeHostCenterChatWithSidebar,
+    getSettings,
+    setSettings: (patch) => setSettings(patch)
+  });
+  return _hostCenterSync;
+}
 function makeLayoutFacetFeature(id) {
   return {
     id,
@@ -26217,7 +26363,7 @@ var SHADOW_DISABLE_DESKTOP_ID = "sidebar-ux-shadow-disable-desktop", SHADOW_DISA
       box-shadow: none !important;
     }
   }
-`, _unhideVanillaTabsTeardown = null, unhideVanillaTabsFeature, debugFeature, _chatReflowTeardown = null, chatReflowFeature, welcomeReflowFeature, secondSidebarFeature, resizeSidebarsFeature, drawerSyncFeature, shadowsDesktopFeature, shadowsMobileFeature, persistDrawerOpenStateFeature, persistDrawerWidthFeature, _slashImpl, slashFeature, drawerLocationFeature, horizontalSplitFeature, tabPositionFeature, taskbarModeFeature, hideDrawerOpenCloseButtonsFeature, dragAndDropDrawerTabsFeature, osModeFeature, coreTabsHiddenFeature, optionsButtonLocationFeature, startButtonLocationFeature, startButtonAlwaysOnScreenEdgeFeature, startButtonAtStripTopFeature, osWindowControlsFeature, FEATURES;
+`, _unhideVanillaTabsTeardown = null, unhideVanillaTabsFeature, debugFeature, _chatReflowTeardown = null, _hostCenterSync = null, chatReflowFeature, welcomeReflowFeature, secondSidebarFeature, resizeSidebarsFeature, drawerSyncFeature, shadowsDesktopFeature, shadowsMobileFeature, persistDrawerOpenStateFeature, persistDrawerWidthFeature, _slashImpl, slashFeature, drawerLocationFeature, horizontalSplitFeature, tabPositionFeature, taskbarModeFeature, hideDrawerOpenCloseButtonsFeature, dragAndDropDrawerTabsFeature, osModeFeature, coreTabsHiddenFeature, optionsButtonLocationFeature, startButtonLocationFeature, startButtonAlwaysOnScreenEdgeFeature, startButtonAtStripTopFeature, osWindowControlsFeature, FEATURES;
 var init_registry = __esm(() => {
   init_state();
   init_tab_list_dnd();
@@ -26230,6 +26376,7 @@ var init_registry = __esm(() => {
   init_animation();
   init_fiber_scan();
   init_reflow();
+  init_host_settings();
   init_cleanup();
   init_secondary();
   init_handles();
@@ -26277,7 +26424,15 @@ var init_registry = __esm(() => {
   };
   chatReflowFeature = {
     id: "chatReflow",
+    unconditional: true,
     mount() {
+      const sync = hostCenterSync();
+      const stopSync = sync.start();
+      registerCleanup(() => {
+        stopSync();
+        sync.revertHostForTeardown();
+        _hostCenterSync = null;
+      });
       if (!getSettings().chatReflow)
         return;
       if (_chatReflowTeardown)
@@ -26288,6 +26443,7 @@ var init_registry = __esm(() => {
     apply(prev, next) {
       if (prev.chatReflow === next.chatReflow)
         return;
+      hostCenterSync().onCanvasChange(!!prev.chatReflow, !!next.chatReflow);
       if (next.chatReflow) {
         injectReflowStyles();
         updateChatReflow();
@@ -27847,7 +28003,7 @@ function buildSettingsPanelDOM() {
   const layout = section("Layout");
   const chat = makeToggle(() => getSettings().chatReflow, (v) => setSettings({ chatReflow: v }));
   appendRow(layout.group, buildSettingRow({
-    label: "Center the chat in the visible area",
+    label: "Smoother chat centering",
     hint: CHAT_REFLOW_HINT,
     control: chat.btn
   }));
@@ -28052,7 +28208,7 @@ function applySettings(prev, next) {
     }
   }
 }
-var selectModeSeq = 0, MODE_TILES_HINT = "Choose how much drawer UI Canvas adds. Vanilla keeps the stock Lumiverse drawers. Taskbar pins the tab strips to the screen edge, so tabs stay reachable even while the drawers are closed. OS mode gives every drawer a Start menu that lists every tab, plus minimize/close window controls.", DRAWER_LAYOUT_HINT = "Which screen edge the drawer tab strips sit on. Sides keeps a strip next to each drawer. Top or Bottom moves them into a single full-width strip and turns Taskbar mode on. On mobile, OS and Taskbar use the last Top/Bottom choice. Vanilla keeps its normal drawer handles and in-drawer tabs.", MAIN_SIDE_HINT = "Which side of the screen the main drawer opens from. It stays in sync with Lumiverse's own Display → Drawer side setting and with Configure Tabs → Swap drawer locations, so all three always agree.", MAIN_SIDE_SWAP_HINT = "Swapping drawer sides…", DRAWER_MODE_HINT = "Single shows one drawer, on one side of the screen. Dual adds a second drawer on the opposite side, with its own separate tabs. Each mode keeps its own saved layout, so switching back and forth restores what you had.", DRAWER_MODE_MOBILE_TASKBAR_HINT = "On phone-width screens, OS and Taskbar use only the main drawer. Choose Vanilla or a wider screen to use the second drawer.", MIRROR_COMPACT_HINT = "Matches the second drawer's open/close handle to the main drawer's size and vertical position, so the two line up. When off, the second drawer keeps its own handle size and position.", MIRROR_COMPACT_LOCK_HINT = "Only available in Dual mode. Switch Drawer mode to Dual to turn this on.", MOVE_CONTROLS_HINT = "Moves the tab strip from the drawer panel out to the screen edge, so tabs stay visible even while the drawer is closed. Taskbar mode and Top/Bottom layouts switch this on automatically.", LOCATION_LOCK_HINT = "Locked while Drawer layout is Top or Bottom: the full-width strip already sits on the screen edge, so there is nothing to move.", OS_MODE_TASKBAR_LOCK_HINT = "Locked while OS mode is on, because its window controls need the pinned strips. Turn OS mode off to change this.", OPTIONS_LOCATION_HINT = "Which drawer shows the Settings gear button. Left and Right mean that side of the screen; if no drawer is open there, the gear stays on the main drawer instead. Both puts a gear in each drawer.", START_LOCATION_HINT = "Which drawer shows the Start button. The Start menu still lists every tab from both drawers, wherever the button lives.", START_LOCATION_LOCK_HINT = "Only used in OS mode. Turn OS mode on to choose where the Start button appears.", START_EDGE_HINT = "Top/Bottom layout only: keeps the Start button at the outer end of the strip, right on the screen edge. When off, Start sits next to the tab buttons instead.", START_EDGE_INERT_HINT = "Only applies to the Top/Bottom layout — the side strips have no outer end to anchor to.", START_STRIP_TOP_HINT = "Sides layout only: lifts the Start button to the top of the vertical tab strip, above the tabs. The Settings gear button stays at the bottom. When off, Start sits in the bottom dock.", START_STRIP_TOP_INERT_HINT = 'Only applies to the Sides layout — the full-width strip has no separate top slot (use "Start button always on screen edge" there).', HIDE_BUTTONS_HINT = "Hides the small handle that opens and closes the drawer. Only available in Taskbar mode.", HIDE_BUTTONS_INERT_HINT = "Has no effect in the Top/Bottom layout: the full-width strip has no open/close handles, so they are always hidden there.", OS_WINDOW_CONTROLS_HINT = "On: every window header shows a minimize (–) and a close (X) button. Off: a single X button that minimizes, matching standard Lumiverse behavior. Either way you can close a window from its tab button’s right-click menu (long-press on touch).", OS_WINDOW_CONTROLS_LOCK_HINT = "Only used in OS mode. Turn OS mode on to change this.", CORE_TABS_HIDDEN_HINT = "Lets you hide built-in tabs (Profile, Reasoning, Loom, and so on) from Configure Tabs. OS mode turns it on automatically, because closing a built-in tab there only hides it — bring it back any time from the Start menu.", CORE_TABS_HIDDEN_OS_LOCK_HINT = "OS mode requires this on. Turn OS mode off to change it.", SHADOWS_DESKTOP_HINT = "Draws a soft shadow along the inner edge of open drawers on desktop-sized screens (wider than 600px), so they stand out from the page behind them.", SHADOWS_MOBILE_HINT = "Draws a soft shadow along the inner edge of open drawers on phone-sized screens (600px or narrower), so they stand out from the page behind them.", CHAT_REFLOW_HINT = "Nudges the chat column over by the width of any open drawer, so the conversation stays centered and no drawer covers it.", WELCOME_REFLOW_HINT = "Nudges the landing page over by the width of any open drawer, so your recent chats stay centered and no drawer covers them.", SLASH_HINT = "When on, typing / in the chat input opens the slash-command menu. Commands added by other extensions appear there too.", PERSIST_OPEN_HINT = "Remembers which drawers were open and which tab each one showed after a reload, so your layout comes back the way you left it.", PERSIST_WIDTH_HINT = "Remembers the width you dragged each drawer to after a reload, so panel sizes come back the way you left them.", DRAG_DROP_HINT = "Drag a tab button to reorder it or move it to the other drawer. Mouse: press and drag after a short move. Touch: press and hold, then drag. Available on desktop-sized screens (wider than 600px); on phones, use Configure Tabs instead.", RESIZE_PANELS_HINT = "Adds a thin grab bar to the inner edge of each drawer. Drag it to make the drawer wider or narrower.", DEBUG_HINT = "Writes [Canvas] messages to the browser console and enables window.__canvasDebug() for inspecting Canvas internals. Useful when reporting a bug — otherwise leave it off.", UNHIDE_VANILLA_TABS_HINT = "Keeps Lumiverse's hidden-tab list empty so Canvas can access every panel. Panels hidden in both places are unhidden in Canvas too; other Canvas-only Configure Tabs hides stay. Turning this off stops automatic un-hiding but does not re-hide panels already shown.", _settingsPanelCtx = null, _storeMod = null, _dispatchMod = null, PANEL_STYLE_ID = "sidebar-ux-panel-styles", MODE_TILE_DEFS;
+var selectModeSeq = 0, MODE_TILES_HINT = "Choose how much drawer UI Canvas adds. Vanilla keeps the stock Lumiverse drawers. Taskbar pins the tab strips to the screen edge, so tabs stay reachable even while the drawers are closed. OS mode gives every drawer a Start menu that lists every tab, plus minimize/close window controls.", DRAWER_LAYOUT_HINT = "Which screen edge the drawer tab strips sit on. Sides keeps a strip next to each drawer. Top or Bottom moves them into a single full-width strip and turns Taskbar mode on. On mobile, OS and Taskbar use the last Top/Bottom choice. Vanilla keeps its normal drawer handles and in-drawer tabs.", MAIN_SIDE_HINT = "Which side of the screen the main drawer opens from. It stays in sync with Lumiverse's own Display → Drawer side setting and with Configure Tabs → Swap drawer locations, so all three always agree.", MAIN_SIDE_SWAP_HINT = "Swapping drawer sides…", DRAWER_MODE_HINT = "Single shows one drawer, on one side of the screen. Dual adds a second drawer on the opposite side, with its own separate tabs. Each mode keeps its own saved layout, so switching back and forth restores what you had.", DRAWER_MODE_MOBILE_TASKBAR_HINT = "On phone-width screens, OS and Taskbar use only the main drawer. Choose Vanilla or a wider screen to use the second drawer.", MIRROR_COMPACT_HINT = "Matches the second drawer's open/close handle to the main drawer's size and vertical position, so the two line up. When off, the second drawer keeps its own handle size and position.", MIRROR_COMPACT_LOCK_HINT = "Only available in Dual mode. Switch Drawer mode to Dual to turn this on.", MOVE_CONTROLS_HINT = "Moves the tab strip from the drawer panel out to the screen edge, so tabs stay visible even while the drawer is closed. Taskbar mode and Top/Bottom layouts switch this on automatically.", LOCATION_LOCK_HINT = "Locked while Drawer layout is Top or Bottom: the full-width strip already sits on the screen edge, so there is nothing to move.", OS_MODE_TASKBAR_LOCK_HINT = "Locked while OS mode is on, because its window controls need the pinned strips. Turn OS mode off to change this.", OPTIONS_LOCATION_HINT = "Which drawer shows the Settings gear button. Left and Right mean that side of the screen; if no drawer is open there, the gear stays on the main drawer instead. Both puts a gear in each drawer.", START_LOCATION_HINT = "Which drawer shows the Start button. The Start menu still lists every tab from both drawers, wherever the button lives.", START_LOCATION_LOCK_HINT = "Only used in OS mode. Turn OS mode on to choose where the Start button appears.", START_EDGE_HINT = "Top/Bottom layout only: keeps the Start button at the outer end of the strip, right on the screen edge. When off, Start sits next to the tab buttons instead.", START_EDGE_INERT_HINT = "Only applies to the Top/Bottom layout — the side strips have no outer end to anchor to.", START_STRIP_TOP_HINT = "Sides layout only: lifts the Start button to the top of the vertical tab strip, above the tabs. The Settings gear button stays at the bottom. When off, Start sits in the bottom dock.", START_STRIP_TOP_INERT_HINT = 'Only applies to the Sides layout — the full-width strip has no separate top slot (use "Start button always on screen edge" there).', HIDE_BUTTONS_HINT = "Hides the small handle that opens and closes the drawer. Only available in Taskbar mode.", HIDE_BUTTONS_INERT_HINT = "Has no effect in the Top/Bottom layout: the full-width strip has no open/close handles, so they are always hidden there.", OS_WINDOW_CONTROLS_HINT = "On: every window header shows a minimize (–) and a close (X) button. Off: a single X button that minimizes, matching standard Lumiverse behavior. Either way you can close a window from its tab button’s right-click menu (long-press on touch).", OS_WINDOW_CONTROLS_LOCK_HINT = "Only used in OS mode. Turn OS mode on to change this.", CORE_TABS_HIDDEN_HINT = "Lets you hide built-in tabs (Profile, Reasoning, Loom, and so on) from Configure Tabs. OS mode turns it on automatically, because closing a built-in tab there only hides it — bring it back any time from the Start menu.", CORE_TABS_HIDDEN_OS_LOCK_HINT = "OS mode requires this on. Turn OS mode off to change it.", SHADOWS_DESKTOP_HINT = "Draws a soft shadow along the inner edge of open drawers on desktop-sized screens (wider than 600px), so they stand out from the page behind them.", SHADOWS_MOBILE_HINT = "Draws a soft shadow along the inner edge of open drawers on phone-sized screens (600px or narrower), so they stand out from the page behind them.", CHAT_REFLOW_HINT = `Smoothly slides the chat column over by the width of any open drawer, so the conversation stays centered and no drawer covers it. Stays in sync with Lumiverse's "Center chat when the sidebar is open": turning this on turns that on, and turning this off puts it back how it was. Turning the Lumiverse setting off turns this off too, and turning it back on restores this.`, WELCOME_REFLOW_HINT = "Nudges the landing page over by the width of any open drawer, so your recent chats stay centered and no drawer covers them.", SLASH_HINT = "When on, typing / in the chat input opens the slash-command menu. Commands added by other extensions appear there too.", PERSIST_OPEN_HINT = "Remembers which drawers were open and which tab each one showed after a reload, so your layout comes back the way you left it.", PERSIST_WIDTH_HINT = "Remembers the width you dragged each drawer to after a reload, so panel sizes come back the way you left them.", DRAG_DROP_HINT = "Drag a tab button to reorder it or move it to the other drawer. Mouse: press and drag after a short move. Touch: press and hold, then drag. Available on desktop-sized screens (wider than 600px); on phones, use Configure Tabs instead.", RESIZE_PANELS_HINT = "Adds a thin grab bar to the inner edge of each drawer. Drag it to make the drawer wider or narrower.", DEBUG_HINT = "Writes [Canvas] messages to the browser console and enables window.__canvasDebug() for inspecting Canvas internals. Useful when reporting a bug — otherwise leave it off.", UNHIDE_VANILLA_TABS_HINT = "Keeps Lumiverse's hidden-tab list empty so Canvas can access every panel. Panels hidden in both places are unhidden in Canvas too; other Canvas-only Configure Tabs hides stay. Turning this off stops automatic un-hiding but does not re-hide panels already shown.", _settingsPanelCtx = null, _storeMod = null, _dispatchMod = null, PANEL_STYLE_ID = "sidebar-ux-panel-styles", MODE_TILE_DEFS;
 var init_panel = __esm(() => {
   init_state();
   init_log();

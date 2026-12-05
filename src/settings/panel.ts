@@ -114,7 +114,7 @@ const SHADOWS_DESKTOP_HINT =
 const SHADOWS_MOBILE_HINT =
   'Draws a soft shadow along the inner edge of open drawers on phone-sized screens (600px or narrower), so they stand out from the page behind them.'
 const CHAT_REFLOW_HINT =
-  'Nudges the chat column over by the width of any open drawer, so the conversation stays centered and no drawer covers it.'
+  'Smoothly slides the chat column over by the width of any open drawer, so the conversation stays centered and no drawer covers it. Stays in sync with Lumiverse\'s "Center chat when the sidebar is open": turning this on turns that on, and turning this off puts it back how it was. Turning the Lumiverse setting off turns this off too, and turning it back on restores this.'
 const WELCOME_REFLOW_HINT =
   'Nudges the landing page over by the width of any open drawer, so your recent chats stay centered and no drawer covers them.'
 const SLASH_HINT =
@@ -1057,7 +1057,7 @@ function buildSettingsPanelDOM(): { root: HTMLElement; refresh: () => void } {
     (v) => setSettings({ chatReflow: v })
   )
   appendRow(layout.group, buildSettingRow({
-    label: 'Center the chat in the visible area',
+    label: 'Smoother chat centering',
     hint: CHAT_REFLOW_HINT,
     control: chat.btn,
   }))

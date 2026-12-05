@@ -64,6 +64,13 @@ export const REFLOW_INSTANT_ATTR = 'data-canvas-reflow-instant'
  *  off. */
 export const WELCOME_REFLOW_CLASS = 'sidebar-ux-welcome-reflow'
 
+/** Root class enabling the chat-column margin rules. Present only while the
+ *  `chatReflow` setting is on (desktop). Without it the shared sheet (kept
+ *  mounted for `welcomeReflow`) would still force the chat column's margins
+ *  to `0px !important` and override Lumiverse's own
+ *  "Center chat when the sidebar is open" (`.chatColumnCentered`). */
+export const CHAT_REFLOW_CLASS = 'sidebar-ux-chat-reflow'
+
 /** The chat element the margins were last applied to. A different element
  *  means a fresh mount → the first application snaps. */
 let _lastReflowedChat: Element | null = null
@@ -103,6 +110,7 @@ export function clearChatMargins(): void {
   const root = document.documentElement
   root.style.removeProperty('--sidebar-ux-chat-ml')
   root.style.removeProperty('--sidebar-ux-chat-mr')
+  root.classList.remove(CHAT_REFLOW_CLASS)
   // A future re-application (cross-up / re-enable) should snap, not animate
   // from the cleared state.
   _lastReflowedChat = null
@@ -156,7 +164,7 @@ export function injectReflowStyles(): void {
   injectStyles(
     'sidebar-ux-reflow',
     `
-    [class*="_chatColumn_"] {
+    html.sidebar-ux-chat-reflow [class*="_chatColumn_"] {
       margin-left: var(--sidebar-ux-chat-ml, 0px) !important;
       margin-right: var(--sidebar-ux-chat-mr, 0px) !important;
       transition: margin 0.35s cubic-bezier(0.4, 0, 0.2, 1) !important;
@@ -167,13 +175,13 @@ export function injectReflowStyles(): void {
        load-time layout slide. The attr is set by updateChatReflow's first pass
        for a new chat element and dropped a painted frame later (double rAF),
        so user open/close margins still animate. */
-    [class*="_chatColumn_"][data-canvas-reflow-instant] {
+    html.sidebar-ux-chat-reflow [class*="_chatColumn_"][data-canvas-reflow-instant] {
       transition: none !important;
     }
     /* Top/Bottom: match the 270ms rail bloom (PANEL_OPEN_MS/PANEL_CLOSE_MS) so
        the chat edge settles with the panel instead of lingering. */
-    html.sidebar-ux-location-top [class*="_chatColumn_"],
-    html.sidebar-ux-location-bottom [class*="_chatColumn_"] {
+    html.sidebar-ux-chat-reflow.sidebar-ux-location-top [class*="_chatColumn_"],
+    html.sidebar-ux-chat-reflow.sidebar-ux-location-bottom [class*="_chatColumn_"] {
       transition-duration: 0.27s !important;
     }
     /* Welcome/Landing: same insets, independent setting. The two ID guards are
@@ -195,7 +203,7 @@ export function injectReflowStyles(): void {
       transition-duration: 0.27s !important;
     }
     @media (max-width: 600px) {
-      [class*="_chatColumn_"] {
+      html.sidebar-ux-chat-reflow [class*="_chatColumn_"] {
         margin-left: 0 !important;
         margin-right: 0 !important;
         transition: none !important;
@@ -366,6 +374,7 @@ export function updateChatReflow(): void {
   // the chat write is gated on its own setting: `welcomeReflow` can keep the
   // sheet injected while `chatReflow` is off (and vice versa).
   if (getSettings().chatReflow) {
+    document.documentElement.classList.add(CHAT_REFLOW_CLASS)
     const chat = getChatColumn()
     const instant = !!chat && chat !== _lastReflowedChat
     if (instant && chat) {
