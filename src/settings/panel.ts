@@ -24,6 +24,7 @@
 // All toggles call setSettings({ field: value }) from settings/state.ts.
 // The "live-apply" effect chain runs through applySettings below.
 
+import { renderTrackWarning } from '../compat/track-warning'
 import type { SpindleFrontendContext } from 'lumiverse-spindle-types'
 import {
   getSettings,
@@ -244,6 +245,16 @@ function injectPanelStyles() {
       line-height: 1.4;
       color: var(--lumiverse-text-dim, var(--lumiverse-text-muted));
     }
+    .sidebar-ux-panel-track-warning {
+      padding: 8px 10px;
+      border-radius: 8px;
+      font-size: calc(12px * var(--lumiverse-font-scale, 1));
+      line-height: 1.4;
+      color: var(--lumiverse-warning, #e0a040);
+      background: color-mix(in srgb, var(--lumiverse-warning, #e0a040) 12%, transparent);
+      border: 1px solid color-mix(in srgb, var(--lumiverse-warning, #e0a040) 35%, transparent);
+    }
+    .sidebar-ux-panel-track-warning[hidden] { display: none; }
     .sidebar-ux-panel-section { min-width: 0; }
     /* Host .subsectionTitle (SettingsModal.module.css) verbatim. */
     .sidebar-ux-panel-section-title {
@@ -682,6 +693,11 @@ function buildSettingsPanelDOM(): { root: HTMLElement; refresh: () => void } {
   headerSub.textContent = 'Drawers, taskbars, and layout — applied live.'
   header.appendChild(headerSub)
   root.appendChild(header)
+  const trackWarning = document.createElement('div')
+  trackWarning.className = 'sidebar-ux-panel-track-warning'
+  trackWarning.setAttribute('role', 'alert')
+  renderTrackWarning(trackWarning)
+  root.appendChild(trackWarning)
 
   // Each toggle is a small object that knows how to refresh its own visual
   // state. The buildToggleControl factory returns a button; the caller

@@ -108,6 +108,113 @@ var init_boot_diag = __esm(() => {
   startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
 });
 
+// src/compat/track.ts
+function parseVersion(v) {
+  const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(String(v ?? "").trim());
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+function compareVersions(a, b) {
+  for (let i = 0;i < 3; i++)
+    if (a[i] !== b[i])
+      return a[i] - b[i];
+  return 0;
+}
+function trackFromBranch(branch) {
+  const b = String(branch ?? "").trim().toLowerCase();
+  if (b === "main" || b === "master")
+    return "main";
+  if (b === "staging")
+    return "staging";
+  return null;
+}
+function checkTrack(info, canvasTrack = CANVAS_TRACK, knownMainVersion = KNOWN_LUMIVERSE_MAIN_VERSION) {
+  if (!info)
+    return { status: "unknown" };
+  let lumiverseTrack = trackFromBranch(info.branch);
+  let via = "branch";
+  if (!lumiverseTrack) {
+    const version = parseVersion(info.backend);
+    const known = parseVersion(knownMainVersion);
+    if (!version || !known)
+      return { status: "unknown" };
+    lumiverseTrack = compareVersions(version, known) > 0 ? "staging" : "main";
+    via = "version";
+  }
+  if (lumiverseTrack === canvasTrack)
+    return { status: "match", lumiverseTrack, via };
+  const name = (t) => t === "main" ? "main" : "staging";
+  const seen = via === "branch" ? `this server runs Lumiverse ${name(lumiverseTrack)}` : `this server looks like Lumiverse ${name(lumiverseTrack)} (version ${info.backend})`;
+  return {
+    status: "mismatch",
+    lumiverseTrack,
+    via,
+    message: `This Canvas build is for Lumiverse ${name(canvasTrack)}, but ${seen}. ` + `Install Canvas's ${name(lumiverseTrack)} build to avoid broken features.`
+  };
+}
+var CANVAS_TRACK = "staging", KNOWN_LUMIVERSE_MAIN_VERSION = "1.2.5";
+
+// src/compat/track-warning.ts
+function paint(el) {
+  const show = _check.status === "mismatch";
+  el.hidden = !show;
+  el.textContent = show && _check.status === "mismatch" ? _check.message : "";
+}
+function renderTrackWarning(el) {
+  for (const t of Array.from(_targets))
+    if (!t.isConnected)
+      _targets.delete(t);
+  _targets.add(el);
+  paint(el);
+}
+function seenKey(info) {
+  return `${SEEN_KEY_PREFIX}${CANVAS_TRACK}:${info.branch ?? ""}:${info.backend ?? ""}`;
+}
+function firstTimeSeen(info) {
+  try {
+    const key = seenKey(info);
+    if (localStorage.getItem(key))
+      return false;
+    localStorage.setItem(key, "1");
+    return true;
+  } catch {
+    return true;
+  }
+}
+function startTrackCheck(ctx) {
+  let done = false;
+  let unsub = null;
+  const finish = () => {
+    done = true;
+    unsub?.();
+    unsub = null;
+  };
+  unsub = ctx.onBackendMessage((payload) => {
+    const msg = payload;
+    if (done || !msg || msg.type !== "HOST_VERSION")
+      return;
+    finish();
+    _check = checkTrack(msg.info ?? null);
+    for (const el of _targets)
+      paint(el);
+    if (_check.status !== "mismatch" || !msg.info)
+      return;
+    console.warn(`[Canvas] ${_check.message}`);
+    if (firstTimeSeen(msg.info))
+      ctx.sendToBackend({ type: "SHOW_TRACK_WARNING", message: _check.message });
+  });
+  const timer = setTimeout(finish, REPLY_TIMEOUT_MS);
+  ctx.sendToBackend({ type: "GET_HOST_VERSION" });
+  return () => {
+    clearTimeout(timer);
+    finish();
+  };
+}
+var REPLY_TIMEOUT_MS = 1e4, SEEN_KEY_PREFIX = "canvas-track-warning:", _check, _targets;
+var init_track_warning = __esm(() => {
+  _check = { status: "unknown" };
+  _targets = new Set;
+});
+
 // src/types.ts
 function normalizeCanvasSettingsFields(s) {
   let out = s;
@@ -4214,7 +4321,7 @@ var init_host_settings = __esm(() => {
   init_store();
 });
 
-// node_modules/.pnpm/preact@10.29.2/node_modules/preact/dist/preact.module.js
+// node_modules/preact/dist/preact.module.js
 function m(n, l) {
   for (var u in l)
     n[u] = l[u];
@@ -4516,7 +4623,7 @@ var init_preact_module = __esm(() => {
   }, H.__r = 0, f = Math.random().toString(8), c = "__d" + f, a = "__a" + f, s = /(PointerCapture)$|Capture$/i, h = 0, p = V(false), v = V(true), y = 0;
 });
 
-// node_modules/.pnpm/preact@10.29.2/node_modules/preact/hooks/dist/hooks.module.js
+// node_modules/preact/hooks/dist/hooks.module.js
 function p2(n, t) {
   c2.__h && c2.__h(r2, n, o2 || t), o2 = 0;
   var u = r2.__H || (r2.__H = { __: [], __h: [] });
@@ -4738,7 +4845,7 @@ var init_folder_icons = __esm(() => {
   allowedAttrs = new Set(["d", "points", "cx", "cy", "r", "x", "y", "x1", "y1", "x2", "y2", "width", "height", "rx", "ry", "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "fill-rule", "clip-rule", "opacity", "fill-opacity", "stroke-opacity"]);
 });
 
-// node_modules/.pnpm/preact@10.29.2/node_modules/preact/jsx-runtime/dist/jsxRuntime.module.js
+// node_modules/preact/jsx-runtime/dist/jsxRuntime.module.js
 function u3(e, t, n, o, i, u) {
   t || (t = {});
   var a, c, p = t;
@@ -27198,6 +27305,16 @@ function injectPanelStyles() {
       line-height: 1.4;
       color: var(--lumiverse-text-dim, var(--lumiverse-text-muted));
     }
+    .sidebar-ux-panel-track-warning {
+      padding: 8px 10px;
+      border-radius: 8px;
+      font-size: calc(12px * var(--lumiverse-font-scale, 1));
+      line-height: 1.4;
+      color: var(--lumiverse-warning, #e0a040);
+      background: color-mix(in srgb, var(--lumiverse-warning, #e0a040) 12%, transparent);
+      border: 1px solid color-mix(in srgb, var(--lumiverse-warning, #e0a040) 35%, transparent);
+    }
+    .sidebar-ux-panel-track-warning[hidden] { display: none; }
     .sidebar-ux-panel-section { min-width: 0; }
     /* Host .subsectionTitle (SettingsModal.module.css) verbatim. */
     .sidebar-ux-panel-section-title {
@@ -27598,6 +27715,11 @@ function buildSettingsPanelDOM() {
   headerSub.textContent = "Drawers, taskbars, and layout — applied live.";
   header.appendChild(headerSub);
   root.appendChild(header);
+  const trackWarning = document.createElement("div");
+  trackWarning.className = "sidebar-ux-panel-track-warning";
+  trackWarning.setAttribute("role", "alert");
+  renderTrackWarning(trackWarning);
+  root.appendChild(trackWarning);
   const makeToggle = (getValue, setValue, opts = {}) => {
     const btn = buildToggleControl(getValue(), (next) => setValue(next), opts.disabled);
     const refresh = () => {
@@ -28054,6 +28176,7 @@ function applySettings(prev, next) {
 }
 var selectModeSeq = 0, MODE_TILES_HINT = "Choose how much drawer UI Canvas adds. Vanilla keeps the stock Lumiverse drawers. Taskbar pins the tab strips to the screen edge, so tabs stay reachable even while the drawers are closed. OS mode gives every drawer a Start menu that lists every tab, plus minimize/close window controls.", DRAWER_LAYOUT_HINT = "Which screen edge the drawer tab strips sit on. Sides keeps a strip next to each drawer. Top or Bottom moves them into a single full-width strip and turns Taskbar mode on. On mobile, OS and Taskbar use the last Top/Bottom choice. Vanilla keeps its normal drawer handles and in-drawer tabs.", MAIN_SIDE_HINT = "Which side of the screen the main drawer opens from. It stays in sync with Lumiverse's own Display → Drawer side setting and with Configure Tabs → Swap drawer locations, so all three always agree.", MAIN_SIDE_SWAP_HINT = "Swapping drawer sides…", DRAWER_MODE_HINT = "Single shows one drawer, on one side of the screen. Dual adds a second drawer on the opposite side, with its own separate tabs. Each mode keeps its own saved layout, so switching back and forth restores what you had.", DRAWER_MODE_MOBILE_TASKBAR_HINT = "On phone-width screens, OS and Taskbar use only the main drawer. Choose Vanilla or a wider screen to use the second drawer.", MIRROR_COMPACT_HINT = "Matches the second drawer's open/close handle to the main drawer's size and vertical position, so the two line up. When off, the second drawer keeps its own handle size and position.", MIRROR_COMPACT_LOCK_HINT = "Only available in Dual mode. Switch Drawer mode to Dual to turn this on.", MOVE_CONTROLS_HINT = "Moves the tab strip from the drawer panel out to the screen edge, so tabs stay visible even while the drawer is closed. Taskbar mode and Top/Bottom layouts switch this on automatically.", LOCATION_LOCK_HINT = "Locked while Drawer layout is Top or Bottom: the full-width strip already sits on the screen edge, so there is nothing to move.", OS_MODE_TASKBAR_LOCK_HINT = "Locked while OS mode is on, because its window controls need the pinned strips. Turn OS mode off to change this.", OPTIONS_LOCATION_HINT = "Which drawer shows the Settings gear button. Left and Right mean that side of the screen; if no drawer is open there, the gear stays on the main drawer instead. Both puts a gear in each drawer.", START_LOCATION_HINT = "Which drawer shows the Start button. The Start menu still lists every tab from both drawers, wherever the button lives.", START_LOCATION_LOCK_HINT = "Only used in OS mode. Turn OS mode on to choose where the Start button appears.", START_EDGE_HINT = "Top/Bottom layout only: keeps the Start button at the outer end of the strip, right on the screen edge. When off, Start sits next to the tab buttons instead.", START_EDGE_INERT_HINT = "Only applies to the Top/Bottom layout — the side strips have no outer end to anchor to.", START_STRIP_TOP_HINT = "Sides layout only: lifts the Start button to the top of the vertical tab strip, above the tabs. The Settings gear button stays at the bottom. When off, Start sits in the bottom dock.", START_STRIP_TOP_INERT_HINT = 'Only applies to the Sides layout — the full-width strip has no separate top slot (use "Start button always on screen edge" there).', HIDE_BUTTONS_HINT = "Hides the small handle that opens and closes the drawer. Only available in Taskbar mode.", HIDE_BUTTONS_INERT_HINT = "Has no effect in the Top/Bottom layout: the full-width strip has no open/close handles, so they are always hidden there.", OS_WINDOW_CONTROLS_HINT = "On: every window header shows a minimize (–) and a close (X) button. Off: a single X button that minimizes, matching standard Lumiverse behavior. Either way you can close a window from its tab button’s right-click menu (long-press on touch).", OS_WINDOW_CONTROLS_LOCK_HINT = "Only used in OS mode. Turn OS mode on to change this.", CORE_TABS_HIDDEN_HINT = "Lets you hide built-in tabs (Profile, Reasoning, Loom, and so on) from Configure Tabs. OS mode turns it on automatically, because closing a built-in tab there only hides it — bring it back any time from the Start menu.", CORE_TABS_HIDDEN_OS_LOCK_HINT = "OS mode requires this on. Turn OS mode off to change it.", SHADOWS_DESKTOP_HINT = "Draws a soft shadow along the inner edge of open drawers on desktop-sized screens (wider than 600px), so they stand out from the page behind them.", SHADOWS_MOBILE_HINT = "Draws a soft shadow along the inner edge of open drawers on phone-sized screens (600px or narrower), so they stand out from the page behind them.", CHAT_REFLOW_HINT = "Nudges the chat column over by the width of any open drawer, so the conversation stays centered and no drawer covers it.", WELCOME_REFLOW_HINT = "Nudges the landing page over by the width of any open drawer, so your recent chats stay centered and no drawer covers them.", SLASH_HINT = "When on, typing / in the chat input opens the slash-command menu. Commands added by other extensions appear there too.", PERSIST_OPEN_HINT = "Remembers which drawers were open and which tab each one showed after a reload, so your layout comes back the way you left it.", PERSIST_WIDTH_HINT = "Remembers the width you dragged each drawer to after a reload, so panel sizes come back the way you left them.", DRAG_DROP_HINT = "Drag a tab button to reorder it or move it to the other drawer. Mouse: press and drag after a short move. Touch: press and hold, then drag. Available on desktop-sized screens (wider than 600px); on phones, use Configure Tabs instead.", RESIZE_PANELS_HINT = "Adds a thin grab bar to the inner edge of each drawer. Drag it to make the drawer wider or narrower.", DEBUG_HINT = "Writes [Canvas] messages to the browser console and enables window.__canvasDebug() for inspecting Canvas internals. Useful when reporting a bug — otherwise leave it off.", UNHIDE_VANILLA_TABS_HINT = "Keeps Lumiverse's hidden-tab list empty so Canvas can access every panel. Panels hidden in both places are unhidden in Canvas too; other Canvas-only Configure Tabs hides stay. Turning this off stops automatic un-hiding but does not re-hide panels already shown.", _settingsPanelCtx = null, _storeMod = null, _dispatchMod = null, PANEL_STYLE_ID = "sidebar-ux-panel-styles", MODE_TILE_DEFS;
 var init_panel = __esm(() => {
+  init_track_warning();
   init_state();
   init_log();
   init_registry();
@@ -28272,6 +28395,7 @@ init_boot_diag();
 
 // src/setup.ts
 init_panel();
+init_track_warning();
 
 // src/layout/main-restore.ts
 init_log();
@@ -29822,6 +29946,7 @@ function setup(ctx) {
     unsubLayoutSaveResults();
     unsubSettingsSaveResults();
   });
+  registerCleanup(startTrackCheck(ctx));
   setHostBridgeContext(ctx);
   syncPersistDebugToBackend((msg) => ctx.sendToBackend(msg));
   plog(`setup start gen=${generation}`);

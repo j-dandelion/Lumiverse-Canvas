@@ -257,7 +257,7 @@ async function saveSettings(state) {
     throw err instanceof Error ? err : new Error(msg);
   }
 }
-spindle.onFrontendMessage(async (payload) => {
+spindle.onFrontendMessage(async (payload, userId) => {
   if (payload.type === "SET_DEBUG") {
     DEBUG = !!payload.debug;
     return;
@@ -308,6 +308,24 @@ spindle.onFrontendMessage(async (payload) => {
     const status = result.status;
     pblog("ipc LAYOUT_DATA", status);
     spindle.sendToFrontend({ type: "LAYOUT_DATA", result });
+  } else if (payload.type === "GET_HOST_VERSION") {
+    let info = null;
+    try {
+      info = await spindle.version?.getInfo?.();
+    } catch (err) {
+      if (DEBUG)
+        spindle.log.warn(`[SidebarUX] version.getInfo failed: ${String(err)}`);
+    }
+    spindle.sendToFrontend({ type: "HOST_VERSION", info }, userId);
+  } else if (payload.type === "SHOW_TRACK_WARNING") {
+    const message = typeof payload.message === "string" ? payload.message : "";
+    if (message) {
+      spindle.toast?.warning?.(message, {
+        title: "Wrong Lumiverse branch",
+        duration: 30000,
+        userId
+      });
+    }
   } else if (payload.type === "LOAD_SETTINGS") {
     pblog("ipc LOAD_SETTINGS");
     await saveQueue;
