@@ -35,7 +35,9 @@ interface BackendCtx {
 
 let _ctx: BackendCtx | null = null
 let _armed = false
-let _saveCounter = 0
+// Start each page at a random offset so two tabs of the same account cannot
+// mistake each other's SAVE_*_RESULT acks for their own (both used to start at 1).
+let _saveCounter = Math.floor(Math.random() * 1_000_000_000)
 const _pendingSaves = new Map<number, { resolve: (r: LoadResult<void>) => void; reject: (err: unknown) => void; timer: ReturnType<typeof setTimeout> }>()
 
 export function setLayoutRepoBackendCtx(ctx: BackendCtx | null): void { _ctx = ctx }

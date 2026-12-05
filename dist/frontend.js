@@ -10848,11 +10848,12 @@ function bindLayoutSaveResultBridge() {
     }
   });
 }
-var BOOT_LOAD_WINDOW_MS = 15000, BOOT_LOAD_INTERVAL_MS = 1000, _windowMs, _intervalMs, _ctx = null, _armed = false, _saveCounter = 0, _pendingSaves;
+var BOOT_LOAD_WINDOW_MS = 15000, BOOT_LOAD_INTERVAL_MS = 1000, _windowMs, _intervalMs, _ctx = null, _armed = false, _saveCounter, _pendingSaves;
 var init_layout_repo = __esm(() => {
   init_boot_diag();
   _windowMs = BOOT_LOAD_WINDOW_MS;
   _intervalMs = BOOT_LOAD_INTERVAL_MS;
+  _saveCounter = Math.floor(Math.random() * 1e9);
   _pendingSaves = new Map;
 });
 
@@ -23634,10 +23635,11 @@ function bindSettingsSaveResultBridge() {
     }
   });
 }
-var _ctx2 = null, _armed2 = false, _saveCounter2 = 0, _pendingSaves2;
+var _ctx2 = null, _armed2 = false, _saveCounter2, _pendingSaves2;
 var init_settings_repo = __esm(() => {
   init_boot_diag();
   init_layout_repo();
+  _saveCounter2 = Math.floor(Math.random() * 1e9);
   _pendingSaves2 = new Map;
 });
 

@@ -37,6 +37,42 @@ async function moveCorruptFile(storage, key, now = Date.now) {
   }
 }
 
+// src/persist/user-store.ts
+var SEEDED_KEYS = ["layout.json", "settings.json"];
+function isNotFound(err) {
+  return (err instanceof Error ? err.message : String(err)) === "File not found";
+}
+async function readOrNull(store, key) {
+  try {
+    const v = await store.read(key);
+    if (typeof v === "string")
+      return v;
+    if (v && typeof v === "object" && typeof v.data === "string") {
+      return v.data;
+    }
+    return null;
+  } catch (err) {
+    if (isNotFound(err))
+      return null;
+    throw err;
+  }
+}
+async function seedUserConfigFromShared(shared, user, keys = SEEDED_KEYS) {
+  for (const key of keys) {
+    if (await readOrNull(user, key) !== null)
+      return [];
+  }
+  const copied = [];
+  for (const key of keys) {
+    const data = await readOrNull(shared, key);
+    if (data === null)
+      continue;
+    await user.write(key, data);
+    copied.push(key);
+  }
+  return copied;
+}
+
 // src/backend.ts
 var LAYOUT_KEY = "layout.json";
 var SETTINGS_KEY = "settings.json";
@@ -51,9 +87,47 @@ function pblog(...args) {
     spindle.log.info(`[SidebarUX][persist] ${args.map(String).join(" ")}`);
   } catch {}
 }
-var saveQueue = Promise.resolve();
-async function readStorageText(key) {
-  const value = await spindle.storage.read(key);
+var saveQueues = new Map;
+function queueFor(userId) {
+  return saveQueues.get(userId) ?? Promise.resolve();
+}
+function sharedStore() {
+  return {
+    read: (k) => spindle.storage.read(k),
+    write: (k, d) => spindle.storage.write(k, d),
+    move: (a, b) => spindle.storage.move(a, b),
+    delete: (k) => spindle.storage.delete(k)
+  };
+}
+function storeFor(userId) {
+  if (!userId)
+    return sharedStore();
+  return {
+    read: (k) => spindle.userStorage.read(k, userId),
+    write: (k, d) => spindle.userStorage.write(k, d, userId),
+    move: (a, b) => spindle.userStorage.move(a, b, userId),
+    delete: (k) => spindle.userStorage.delete(k, userId)
+  };
+}
+var seeding = new Map;
+function ensureSeeded(userId, store) {
+  if (!userId)
+    return Promise.resolve();
+  let p = seeding.get(userId);
+  if (!p) {
+    p = seedUserConfigFromShared(sharedStore(), store).then((copied) => {
+      if (copied.length > 0)
+        pblog("seeded per-user config from shared", copied.join(","));
+    }, (err) => {
+      seeding.delete(userId);
+      pblog("seed per-user config failed", err instanceof Error ? err.message : String(err));
+    });
+    seeding.set(userId, p);
+  }
+  return p;
+}
+async function readStorageText(store, key) {
+  const value = await store.read(key);
   if (typeof value === "string")
     return value;
   if (value && typeof value === "object" && typeof value.data === "string") {
@@ -61,10 +135,10 @@ async function readStorageText(key) {
   }
   return null;
 }
-async function readJsonFile(key) {
+async function readJsonFile(store, key) {
   let data;
   try {
-    data = await readStorageText(key);
+    data = await readStorageText(store, key);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (msg === "File not found")
@@ -75,18 +149,18 @@ async function readJsonFile(key) {
     return { data, bytes: data.length };
   return null;
 }
-async function atomicWrite(key, tmpKey, json) {
-  await spindle.storage.write(tmpKey, json);
+async function atomicWrite(store, key, tmpKey, json) {
+  await store.write(tmpKey, json);
   try {
-    await spindle.storage.move(tmpKey, key);
+    await store.move(tmpKey, key);
   } catch (moveErr) {
     const mmsg = moveErr instanceof Error ? moveErr.message : String(moveErr);
     if (DEBUG || PERSIST_DEBUG) {
       spindle.log.warn(`[SidebarUX] Atomic move failed, falling back to direct write: ${mmsg}`);
     }
-    await spindle.storage.write(key, json);
+    await store.write(key, json);
     try {
-      await spindle.storage.delete(tmpKey);
+      await store.delete(tmpKey);
     } catch {}
   }
 }
@@ -102,21 +176,21 @@ function emptyResult() {
 function errorResult(reason) {
   return { status: "error", reason };
 }
-async function tryMigrateV1ToV2(raw) {
+async function tryMigrateV1ToV2(store, raw) {
   const migrated = migrateLegacyPayload(raw);
   if (migrated) {
     const layoutJson = JSON.stringify(migrated.layout, null, 2);
     const settingsJson = JSON.stringify(migrated.settings, null, 2);
-    await atomicWrite(LAYOUT_KEY, LAYOUT_TMP_KEY, layoutJson);
-    await atomicWrite(SETTINGS_KEY, SETTINGS_TMP_KEY, settingsJson);
+    await atomicWrite(store, LAYOUT_KEY, LAYOUT_TMP_KEY, layoutJson);
+    await atomicWrite(store, SETTINGS_KEY, SETTINGS_TMP_KEY, settingsJson);
     pblog("v1\u2192v2 migration: wrote layout.json + settings.json");
     return true;
   }
   return false;
 }
-async function loadLayout() {
+async function loadLayout(store) {
   try {
-    const raw = await readJsonFile(LAYOUT_KEY);
+    const raw = await readJsonFile(store, LAYOUT_KEY);
     if (!raw)
       return emptyResult();
     let parsed;
@@ -127,14 +201,14 @@ async function loadLayout() {
       if (DEBUG || PERSIST_DEBUG) {
         spindle.log.warn(`[SidebarUX] Failed to parse layout: ${msg}`);
       }
-      await moveCorruptFile2(LAYOUT_KEY, msg);
+      await moveCorruptFile2(store, LAYOUT_KEY, msg);
       return errorResult(`parse failed: ${msg}`);
     }
     if (parsed && typeof parsed === "object") {
       if (parsed.version === 1 || parsed.settings !== undefined && parsed.version !== 2) {
-        const migrated = await tryMigrateV1ToV2(raw.data);
+        const migrated = await tryMigrateV1ToV2(store, raw.data);
         if (migrated) {
-          const fresh = await readJsonFile(LAYOUT_KEY);
+          const fresh = await readJsonFile(store, LAYOUT_KEY);
           if (fresh) {
             try {
               parsed = JSON.parse(fresh.data);
@@ -157,20 +231,20 @@ async function loadLayout() {
   }
   return emptyResult();
 }
-async function loadSettings() {
+async function loadSettings(store) {
   try {
-    const raw = await readJsonFile(SETTINGS_KEY);
+    const raw = await readJsonFile(store, SETTINGS_KEY);
     if (!raw) {
-      const layoutRaw = await readJsonFile(LAYOUT_KEY);
+      const layoutRaw = await readJsonFile(store, LAYOUT_KEY);
       if (layoutRaw) {
         let parsed;
         try {
           parsed = JSON.parse(layoutRaw.data);
         } catch {}
         if (parsed && typeof parsed === "object" && parsed.settings !== undefined) {
-          const migrated = await tryMigrateV1ToV2(layoutRaw.data);
+          const migrated = await tryMigrateV1ToV2(store, layoutRaw.data);
           if (migrated) {
-            const fresh = await readJsonFile(SETTINGS_KEY);
+            const fresh = await readJsonFile(store, SETTINGS_KEY);
             if (fresh) {
               try {
                 const freshParsed = JSON.parse(fresh.data);
@@ -194,7 +268,7 @@ async function loadSettings() {
       if (DEBUG || PERSIST_DEBUG) {
         spindle.log.warn(`[SidebarUX] Failed to parse settings: ${msg}`);
       }
-      await moveCorruptFile2(SETTINGS_KEY, msg);
+      await moveCorruptFile2(store, SETTINGS_KEY, msg);
       return errorResult(`parse failed: ${msg}`);
     }
     pblog("disk-read settings ok", `bytes=${raw.bytes}`, `version=${parsed?.version ?? "?"}`);
@@ -207,12 +281,12 @@ async function loadSettings() {
     return errorResult(`read failed: ${msg}`);
   }
 }
-async function moveCorruptFile2(key, reason) {
+async function moveCorruptFile2(store, key, reason) {
   const newKey = await moveCorruptFile({
-    read: readStorageText,
-    write: (k, contents) => spindle.storage.write(k, contents),
-    move: (from, to) => spindle.storage.move(from, to),
-    delete: (k) => spindle.storage.delete(k)
+    read: (k) => readStorageText(store, k),
+    write: (k, contents) => store.write(k, contents),
+    move: (from, to) => store.move(from, to),
+    delete: (k) => store.delete(k)
   }, key);
   if (newKey) {
     pblog(`moved corrupt ${key} \u2192 ${newKey}`, reason);
@@ -223,14 +297,14 @@ async function moveCorruptFile2(key, reason) {
     pblog(`failed to move corrupt ${key}`, reason);
   }
 }
-async function saveLayout(state) {
+async function saveLayout(store, state) {
   if (!state || typeof state !== "object") {
     throw new Error("invalid layout payload (not an object)");
   }
   const json = JSON.stringify(state, null, 2);
   pblog("disk-write layout start", `bytes=${json.length}`);
   try {
-    await atomicWrite(LAYOUT_KEY, LAYOUT_TMP_KEY, json);
+    await atomicWrite(store, LAYOUT_KEY, LAYOUT_TMP_KEY, json);
     pblog("disk-write layout ok");
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -240,14 +314,14 @@ async function saveLayout(state) {
     throw err instanceof Error ? err : new Error(msg);
   }
 }
-async function saveSettings(state) {
+async function saveSettings(store, state) {
   if (!state || typeof state !== "object") {
     throw new Error("invalid settings payload (not an object)");
   }
   const json = JSON.stringify(state, null, 2);
   pblog("disk-write settings start", `bytes=${json.length}`);
   try {
-    await atomicWrite(SETTINGS_KEY, SETTINGS_TMP_KEY, json);
+    await atomicWrite(store, SETTINGS_KEY, SETTINGS_TMP_KEY, json);
     pblog("disk-write settings ok");
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -257,7 +331,15 @@ async function saveSettings(state) {
     throw err instanceof Error ? err : new Error(msg);
   }
 }
-spindle.onFrontendMessage(async (payload) => {
+spindle.onFrontendMessage(async (payload, rawUserId) => {
+  const userId = typeof rawUserId === "string" ? rawUserId : "";
+  const store = storeFor(userId);
+  const reply = (msg) => {
+    if (userId)
+      spindle.sendToFrontend(msg, userId);
+    else
+      spindle.sendToFrontend(msg);
+  };
   if (payload.type === "SET_DEBUG") {
     DEBUG = !!payload.debug;
     return;
@@ -270,9 +352,10 @@ spindle.onFrontendMessage(async (payload) => {
   if (payload.type === "SAVE_LAYOUT") {
     pblog("ipc SAVE_LAYOUT");
     const saveId = typeof payload.saveId === "number" ? payload.saveId : 0;
-    saveQueue = saveQueue.then(() => saveLayout(payload.layout)).then(() => {
+    await ensureSeeded(userId, store);
+    const queued = queueFor(userId).then(() => saveLayout(store, payload.layout)).then(() => {
       if (saveId > 0) {
-        spindle.sendToFrontend({ type: "SAVE_LAYOUT_RESULT", saveId, result: { status: "ok" } });
+        reply({ type: "SAVE_LAYOUT_RESULT", saveId, result: { status: "ok" } });
       }
     }).catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
@@ -280,16 +363,18 @@ spindle.onFrontendMessage(async (payload) => {
         spindle.log.warn(`[SidebarUX] Queued layout save failed: ${msg}`);
       }
       if (saveId > 0) {
-        spindle.sendToFrontend({ type: "SAVE_LAYOUT_RESULT", saveId, result: { status: "error", reason: msg } });
+        reply({ type: "SAVE_LAYOUT_RESULT", saveId, result: { status: "error", reason: msg } });
       }
     });
-    await saveQueue;
+    saveQueues.set(userId, queued);
+    await queued;
   } else if (payload.type === "SAVE_SETTINGS") {
     pblog("ipc SAVE_SETTINGS");
     const saveId = typeof payload.saveId === "number" ? payload.saveId : 0;
-    saveQueue = saveQueue.then(() => saveSettings(payload.settings)).then(() => {
+    await ensureSeeded(userId, store);
+    const queued = queueFor(userId).then(() => saveSettings(store, payload.settings)).then(() => {
       if (saveId > 0) {
-        spindle.sendToFrontend({ type: "SAVE_SETTINGS_RESULT", saveId, result: { status: "ok" } });
+        reply({ type: "SAVE_SETTINGS_RESULT", saveId, result: { status: "ok" } });
       }
     }).catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
@@ -297,23 +382,26 @@ spindle.onFrontendMessage(async (payload) => {
         spindle.log.warn(`[SidebarUX] Queued settings save failed: ${msg}`);
       }
       if (saveId > 0) {
-        spindle.sendToFrontend({ type: "SAVE_SETTINGS_RESULT", saveId, result: { status: "error", reason: msg } });
+        reply({ type: "SAVE_SETTINGS_RESULT", saveId, result: { status: "error", reason: msg } });
       }
     });
-    await saveQueue;
+    saveQueues.set(userId, queued);
+    await queued;
   } else if (payload.type === "LOAD_LAYOUT") {
     pblog("ipc LOAD_LAYOUT");
-    await saveQueue;
-    const result = await loadLayout();
+    await ensureSeeded(userId, store);
+    await queueFor(userId);
+    const result = await loadLayout(store);
     const status = result.status;
     pblog("ipc LAYOUT_DATA", status);
-    spindle.sendToFrontend({ type: "LAYOUT_DATA", result });
+    reply({ type: "LAYOUT_DATA", result });
   } else if (payload.type === "LOAD_SETTINGS") {
     pblog("ipc LOAD_SETTINGS");
-    await saveQueue;
-    const result = await loadSettings();
+    await ensureSeeded(userId, store);
+    await queueFor(userId);
+    const result = await loadSettings(store);
     const status = result.status;
     pblog("ipc SETTINGS_DATA", status);
-    spindle.sendToFrontend({ type: "SETTINGS_DATA", result });
+    reply({ type: "SETTINGS_DATA", result });
   }
 });
