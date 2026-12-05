@@ -20487,6 +20487,8 @@ function scheduleReflow() {
   });
 }
 function updateChatReflow() {
+  if (!isInstanceActive())
+    return;
   if (deferModeRevealReflow(updateChatReflow))
     return;
   if (isMobileViewport()) {
@@ -28325,6 +28327,34 @@ var init_mode_recovery = __esm(() => {
 // src/frontend.ts
 init_boot_diag();
 
+// src/lifecycle/dom-sweep.ts
+var PREFIXES = ["sidebar-ux-", "canvas-"];
+var hasPrefix = (name) => PREFIXES.some((p) => name.startsWith(p));
+function sweepCanvasDom(doc = typeof document === "undefined" ? undefined : document) {
+  if (!doc)
+    return;
+  for (const style of Array.from(doc.querySelectorAll("style[id]"))) {
+    if (hasPrefix(style.id))
+      style.remove();
+  }
+  for (const el of [doc.documentElement, doc.body]) {
+    if (!el)
+      continue;
+    for (const cls of Array.from(el.classList))
+      if (hasPrefix(cls))
+        el.classList.remove(cls);
+    const style = el.style;
+    const vars = [];
+    for (let i = 0;i < style.length; i++) {
+      const prop = style.item(i);
+      if (prop.startsWith("--") && hasPrefix(prop.slice(2)))
+        vars.push(prop);
+    }
+    for (const prop of vars)
+      style.removeProperty(prop);
+  }
+}
+
 // src/setup.ts
 init_panel();
 
@@ -30178,6 +30208,7 @@ function setup(ctx) {
     plog(`setup teardown gen=${generation}`);
     endLifecycle(generation);
     cleanupAll();
+    sweepCanvasDom();
     cancelLoadSavedLayout();
     disarmLayoutRepo();
     disarmSettingsRepo();

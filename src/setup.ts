@@ -31,6 +31,7 @@
 // persistTabAssignments setting was removed — secondary tab assignments
 // (+ activeTabId) are always saved and restored.
 
+import { sweepCanvasDom } from './lifecycle/dom-sweep'
 import type { SpindleFrontendContext } from 'lumiverse-spindle-types'
 import { clearSettingsPanelContext, mountSettingsPanel } from './settings/panel'
 import { getBackendCtx, setBackendCtx, CANVAS_VERSION } from './persist/backend-ctx'
@@ -635,6 +636,9 @@ export function setup(ctx: SpindleFrontendContext) {
     // import() thens) checks the lifecycle and no-ops once this is false.
     endLifecycle(generation)
     cleanupAll()
+    // Catch-all: drop any Canvas sheet, root class or root variable a
+    // feature teardown missed, so a disabled Canvas leaves the host clean.
+    sweepCanvasDom()
     // Keep the load guard active while cleanup tears down observers. This
     // prevents stopMainDrawerPersistence from saving host defaults during
     // hydration; cancel the load before disarming persistence below.

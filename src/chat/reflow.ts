@@ -53,6 +53,7 @@ import { TAB_LIST_WIDTH_PX, MAIN_MIRROR_WIDTH_VAR } from '../sidebar/styles'
 import { isMainMirrorActive, isCanvasMainOpen } from '../sidebar/main-mirror-drawer'
 import { isMainTabListPinActive } from '../sidebar/main-tab-pin'
 import { hasSecondaryAssignedTabs } from '../tabs/assignment'
+import { isInstanceActive } from '../lifecycle/instance'
 
 /** One-shot chat-column attr that suppresses the margin transition for the
  *  FIRST margin application of a given chat element (boot restore / late chat
@@ -347,6 +348,9 @@ export function scheduleReflow(): void {
 }
 
 export function updateChatReflow(): void {
+  // A reflow scheduled before teardown must not re-add the welcome class,
+  // margins or inset vars after the disable sweep has removed them.
+  if (!isInstanceActive()) return
   if (deferModeRevealReflow(updateChatReflow)) return
   // Mobile: reflow is a complete no-op. The host CSS controls the
   // chat column layout at ≤600px (the drawer overlays the chat),
