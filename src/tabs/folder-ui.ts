@@ -1,8 +1,8 @@
 import type { Side } from '../core/model'
 import { browserVisible, folderFor, folderContaining, itemId, organizationFor, type Folder } from '../core/organization'
 import { dispatch, dispatchBatch, getHost, getModel, onModelChanged } from '../recon/dispatch'
-import { closeCanvasMainDrawer, getMainMirrorPanel, getMainMirrorTabList, isCanvasMainOpen, openCanvasMainDrawer } from '../sidebar/main-mirror-drawer'
-import { closeSecondarySidebar, getSecondaryPanel, getSecondaryTabList, isSecondarySidebarOpen, openSecondarySidebar } from '../sidebar/secondary'
+import { closeCanvasMainDrawer, getMainMirrorPanel, getMainMirrorTabList, openCanvasMainDrawer } from '../sidebar/main-mirror-drawer'
+import { closeSecondarySidebar, getSecondaryPanel, getSecondaryTabList, openSecondarySidebar } from '../sidebar/secondary'
 import { DRAWER_SHELL_CREATED_EVENT } from '../sidebar/drawer-shell'
 import { getFullCatalog } from './configure-catalog'
 import { BUILTIN_ICON_SVGS } from './builtin-icons'
@@ -82,28 +82,40 @@ export async function browseFolder(side: Side, id: string): Promise<void> {
  * only with the pinned taskbar strip, which keeps the drawer reopenable.
  * OS mode collapses the drawer the way minimizing its window does.
  */
+function isFolderListingOnScreen(side: Side, id: string): boolean {
+  if (getModel()?.folderBrowser?.[side] !== id) return false
+  const panel = side === 'primary' ? getMainMirrorPanel() : getSecondaryPanel()
+  if (!panel?.hasAttribute('data-canvas-folder-browser') || typeof window === 'undefined') return false
+  const rect = panel.getBoundingClientRect()
+  const style = getComputedStyle(panel)
+  return rect.width > 1 && rect.height > 1
+    && rect.right > 0 && rect.left < window.innerWidth
+    && rect.bottom > 0 && rect.top < window.innerHeight
+    && style.visibility !== 'hidden' && style.display !== 'none'
+}
+
 export function toggleFolder(side: Side, id: string): Promise<void> {
-  const model = getModel()
-  // Both the shell and the model must say open: after a refresh the shell
-  // can report open while the drawer is not on screen, and closing it then
-  // looks like a click that did nothing.
-  const open = !!model?.drawers[side].open
-    && (side === 'primary' ? isCanvasMainOpen() : isSecondarySidebarOpen())
-  const showing = !!model && model.folderBrowser?.[side] === id
+  // Decide from what the member sees: this folder's list on screen. The
+  // shell flags and the model's drawer state can each disagree with the
+  // screen (after a refresh, a mode switch, or in OS mode), and trusting
+  // either made the click close an off-screen drawer or do nothing.
+  const listing = isFolderListingOnScreen(side, id)
   if (isOsModeEnabled()) {
     // OS mode: same as a strip click on the displayed window, which
     // minimizes it, i.e. collapses the drawer (os/actions.ts).
-    if (open && showing) {
+    if (listing) {
       const generation = currentLifecycleGeneration()
       return dispatchBatch([{ t: 'setDrawer', side, open: false }]).then(() => {
         if (!isLifecycleCurrent(generation)) return
-        commandDrawerOpen(side, false)
+        if (!commandDrawerOpen(side, false)) {
+          if (side === 'primary') closeCanvasMainDrawer(); else closeSecondarySidebar()
+        }
         renderFolders()
       })
     }
     return browseFolder(side, id)
   }
-  if (open && showing && (!isMobileViewport() || isTaskbarModeEnabled())) {
+  if (listing && (!isMobileViewport() || isTaskbarModeEnabled())) {
     if (side === 'primary') closeCanvasMainDrawer(); else closeSecondarySidebar()
     renderFolders()
     return Promise.resolve()

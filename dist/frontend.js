@@ -16584,23 +16584,36 @@ async function browseFolder(side, id) {
     openSecondarySidebar();
   renderFolders();
 }
+function isFolderListingOnScreen(side, id) {
+  if (getModel()?.folderBrowser?.[side] !== id)
+    return false;
+  const panel = side === "primary" ? getMainMirrorPanel() : getSecondaryPanel();
+  if (!panel?.hasAttribute("data-canvas-folder-browser") || typeof window === "undefined")
+    return false;
+  const rect = panel.getBoundingClientRect();
+  const style = getComputedStyle(panel);
+  return rect.width > 1 && rect.height > 1 && rect.right > 0 && rect.left < window.innerWidth && rect.bottom > 0 && rect.top < window.innerHeight && style.visibility !== "hidden" && style.display !== "none";
+}
 function toggleFolder(side, id) {
-  const model = getModel();
-  const open = !!model?.drawers[side].open && (side === "primary" ? isCanvasMainOpen() : isSecondarySidebarOpen());
-  const showing = !!model && model.folderBrowser?.[side] === id;
+  const listing = isFolderListingOnScreen(side, id);
   if (isOsModeEnabled()) {
-    if (open && showing) {
+    if (listing) {
       const generation = currentLifecycleGeneration();
       return dispatchBatch([{ t: "setDrawer", side, open: false }]).then(() => {
         if (!isLifecycleCurrent(generation))
           return;
-        commandDrawerOpen(side, false);
+        if (!commandDrawerOpen(side, false)) {
+          if (side === "primary")
+            closeCanvasMainDrawer();
+          else
+            closeSecondarySidebar();
+        }
         renderFolders();
       });
     }
     return browseFolder(side, id);
   }
-  if (open && showing && (!isMobileViewport() || isTaskbarModeEnabled())) {
+  if (listing && (!isMobileViewport() || isTaskbarModeEnabled())) {
     if (side === "primary")
       closeCanvasMainDrawer();
     else
