@@ -52,6 +52,7 @@ import {
 import { FEATURES, alwaysCleanups } from './features/registry'
 import { cancelModeReveal } from './settings/mode-reveal'
 import { registerCleanup, cleanupAll } from './sidebar/cleanup'
+import { returnHiddenTabsToHost, startHostHiddenAdoption } from './tabs/adopt-host-hidden'
 import { startMainDrawerPersistence, stopMainDrawerPersistence, beginMainDrawerRestoreGuard, unsuppressMainDrawer } from './sidebar/main-persist'
 import { isMobileViewport, startMobileExclusion } from './sidebar/mobile-exclusion'
 import { startSideChangeWatcher } from './sidebar/drawer-sync'
@@ -159,6 +160,11 @@ export function setup(ctx: SpindleFrontendContext) {
   // hydrated layout instead of inheriting the disabled session's set.
   // Registered here so cleanupAll (teardown AND next-boot's stale-instance
   // sweep) clears it before hydrate re-seeds.
+  // Give Lumiverse back the tabs Canvas hides before the list is reset, so
+  // turning Canvas off does not reveal them (adopt-host-hidden.ts).
+  registerCleanup(() => returnHiddenTabsToHost({
+    unhideVanillaTabs: () => !!getSettings().unhideVanillaTabs,
+  }))
   registerCleanup(resetCanvasHiddenTabIds)
   // LUMI-21: the tab-register observer re-arms the hidden-sync debounce
   // DURING teardown (restoreHostContent re-registers host tabs); this
@@ -422,6 +428,11 @@ export function setup(ctx: SpindleFrontendContext) {
     dlog(`drawerObserver.start`)
     drawerObserver.start()
     dlog(`drawerObserver.start done`)
+    // Tabs hidden in Lumiverse before Canvas was on never render a button,
+    // so Canvas could not list them. Move that list into Canvas's own.
+    registerCleanup(startHostHiddenAdoption({
+      unhideVanillaTabs: () => !!getSettings().unhideVanillaTabs,
+    }))
     // Initialize the SecondaryDrawer state machine after DrawerObserver is
     // running. This wires up tab unregistration cleanup and prepares the
     // state machine for assignToSecondary / unassignFromSecondary calls.

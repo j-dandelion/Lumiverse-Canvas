@@ -4045,6 +4045,7 @@ function scanForHostSettings(fiber, depth, maxDepth, visited) {
       const hasSetSetting = keys.includes("setSetting") && typeof state.setSetting === "function";
       if (hasDrawerSettings) {
         _cachedDrawerSettings = state.drawerSettings;
+        _drawerSettingsFromFiber = true;
       }
       if (hasSetSetting) {
         _cachedSetSetting = state.setSetting;
@@ -4197,6 +4198,10 @@ async function writeHostDrawerSettingsViaApi(patch, signal) {
       body: JSON.stringify({ value: merged })
     });
     if (res.ok) {
+      if (!_drawerSettingsFromFiber) {
+        _cachedDrawerSettings = merged;
+        _cacheTimestamp = Date.now();
+      }
       dlog("writeHostDrawerSettingsViaApi: ok", { patch });
       return true;
     }
@@ -4210,16 +4215,105 @@ async function writeHostDrawerSettingsViaApi(patch, signal) {
     signal?.removeEventListener("abort", abortFromCaller);
   }
 }
+function liveStoreState() {
+  try {
+    const findApi = findHostStoreApi;
+    const state = typeof findApi === "function" ? findApi()?.getState?.() : null;
+    return state && typeof state === "object" ? state : null;
+  } catch {
+    return null;
+  }
+}
+function readLiveHostHiddenTabIds() {
+  const live = liveStoreState()?.drawerSettings;
+  if (!live || typeof live !== "object")
+    return null;
+  return Array.isArray(live.hiddenTabIds) ? live.hiddenTabIds.slice() : [];
+}
+function writeLiveHostHiddenTabIds(ids) {
+  const state = liveStoreState();
+  if (!state?.drawerSettings || typeof state.setSetting !== "function")
+    return false;
+  try {
+    state.setSetting("drawerSettings", { ...state.drawerSettings, hiddenTabIds: ids });
+  } catch (err) {
+    dlog("writeLiveHostHiddenTabIds: store write failed", String(err));
+    return false;
+  }
+  if (!_drawerSettingsFromFiber) {
+    _cachedDrawerSettings = { ..._cachedDrawerSettings ?? state.drawerSettings, hiddenTabIds: ids };
+    _cacheTimestamp = Date.now();
+  }
+  return true;
+}
+async function readHostHiddenTabIds(signal) {
+  const live = readLiveHostHiddenTabIds();
+  if (live)
+    return live;
+  const cached = getHostDrawerSettings();
+  if (cached && Array.isArray(cached.hiddenTabIds) && cached.hiddenTabIds.length > 0) {
+    return cached.hiddenTabIds.slice();
+  }
+  const viaApi = await readHostDrawerSettingsViaApi(signal);
+  return viaApi ? Array.isArray(viaApi.hiddenTabIds) ? viaApi.hiddenTabIds.slice() : [] : null;
+}
+async function writeHostHiddenTabIds(ids, signal) {
+  if (writeLiveHostHiddenTabIds(ids))
+    return true;
+  return writeHostDrawerSettingsViaApi({ hiddenTabIds: ids }, signal);
+}
+async function readHostDrawerSettingsViaApi(signal) {
+  const controller = new AbortController;
+  const abortFromCaller = () => controller.abort();
+  if (signal?.aborted)
+    controller.abort();
+  else
+    signal?.addEventListener("abort", abortFromCaller, { once: true });
+  const timeout = setTimeout(() => controller.abort(), 3000);
+  try {
+    const doFetch = _settingsApiFetch ?? ((url, init) => fetch(url, init));
+    const res = await doFetch("/api/v1/settings/drawerSettings", {
+      signal: controller.signal,
+      method: "GET",
+      credentials: "include",
+      headers: { Accept: "application/json" }
+    });
+    let value;
+    if (res.status === 404) {
+      value = {};
+    } else {
+      if (!res.ok)
+        return null;
+      const row = await res.json();
+      if (!row || typeof row.value !== "object" || row.value === null)
+        return null;
+      value = row.value;
+    }
+    findHostSettings();
+    if (!_drawerSettingsFromFiber) {
+      _cachedDrawerSettings = value;
+      _cacheTimestamp = Date.now();
+    }
+    return value;
+  } catch (err) {
+    dlog("readHostDrawerSettingsViaApi: failed", String(err));
+    return null;
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener("abort", abortFromCaller);
+  }
+}
 function isHostDrawerSettingsWritable() {
   if (_testSetSetting)
     return true;
   findHostSettings();
   return _cachedSetSetting !== null;
 }
-var _cachedDrawerSettings = null, _cachedSetSetting = null, _cacheTimestamp = 0, CACHE_TTL_MS = 3000, _testSetSetting = null, _settingsApiFetch = null;
+var _cachedDrawerSettings = null, _cachedSetSetting = null, _cacheTimestamp = 0, CACHE_TTL_MS = 3000, _drawerSettingsFromFiber = false, _testSetSetting = null, _settingsApiFetch = null;
 var init_host_settings = __esm(() => {
   init_fiber();
   init_log();
+  init_store();
   init_store();
 });
 
@@ -10565,6 +10659,100 @@ var init_live_tab_order = __esm(() => {
   _titleResolvedLogged = new Set;
 });
 
+// src/tabs/adopt-host-hidden.ts
+async function readHostHiddenIds(signal) {
+  return normalizeHiddenIds(await readHostHiddenTabIds(signal));
+}
+async function waitForHostTabs(ids, live, rewriteHost, hideInModel = true) {
+  const pending = new Set(ids);
+  const started = Date.now();
+  const rewrites = [...HOST_REWRITE_AT_MS];
+  let resolvedAny = false;
+  while (pending.size > 0 && live() && Date.now() - started < MODEL_HIDE_TIMEOUT_MS) {
+    await new Promise((resolve) => setTimeout(resolve, MODEL_HIDE_POLL_MS));
+    if (!live())
+      return;
+    await Promise.resolve().then(() => init_dispatch());
+    const host = getHost();
+    const model = getModel();
+    if (!host || !model)
+      continue;
+    const intents = [];
+    for (const id of pending) {
+      const key = host.findKey(id);
+      if (!key)
+        continue;
+      pending.delete(id);
+      resolvedAny = true;
+      if (hideInModel && !model.hidden.includes(key))
+        intents.push({ t: "setHidden", key, hidden: true });
+    }
+    if (intents.length > 0) {
+      try {
+        await dispatchBatch(intents);
+      } catch (err) {
+        dlog("[tabs] adopt host hidden: model hide failed", String(err));
+      }
+    }
+    if (!resolvedAny && rewrites.length > 0 && Date.now() - started >= rewrites[0]) {
+      rewrites.shift();
+      dlog("[tabs] adopt host hidden: tabs not rendered yet, writing the cleared list again");
+      await rewriteHost();
+    }
+  }
+  if (pending.size > 0)
+    dlog("[tabs] adopt host hidden: not rendered", { ids: [...pending] });
+}
+function startHostHiddenAdoption(deps) {
+  const generation = currentLifecycleGeneration();
+  const controller = new AbortController;
+  const live = () => !controller.signal.aborted && isLifecycleCurrent(generation);
+  (async () => {
+    await _pendingReturn;
+    if (!live() || deps.unhideVanillaTabs())
+      return;
+    const hostIds = await readHostHiddenIds(controller.signal);
+    if (!live() || hostIds.length === 0 || deps.unhideVanillaTabs())
+      return;
+    setCanvasHiddenTabIds(mergeHiddenTabIdLists(getCanvasHiddenTabIds(), hostIds));
+    const ok = await writeHostHiddenIds([], controller.signal);
+    if (!live())
+      return;
+    dlog("[tabs] adopted Lumiverse hidden tabs", { ids: hostIds, clearedHost: ok });
+    try {
+      syncHiddenTabsFromHost();
+    } catch (err) {
+      dlog("[tabs] adopt host hidden: sync failed", String(err));
+    }
+    if (ok) {
+      await waitForHostTabs(hostIds, live, () => writeHostHiddenIds([], controller.signal));
+    }
+  })().catch((err) => dlog("[tabs] adopt host hidden failed", String(err)));
+  return () => controller.abort();
+}
+function returnHiddenTabsToHost(deps) {
+  if (deps.unhideVanillaTabs())
+    return;
+  const ids = getCanvasHiddenTabIds();
+  if (ids.length === 0)
+    return;
+  _pendingReturn = writeHostHiddenIds(ids).then((ok) => {
+    dlog("[tabs] returned hidden tabs to Lumiverse", { ids, ok });
+  }, () => {
+    return;
+  });
+}
+var _pendingReturn, writeHostHiddenIds, MODEL_HIDE_POLL_MS = 150, MODEL_HIDE_TIMEOUT_MS = 15000, HOST_REWRITE_AT_MS;
+var init_adopt_host_hidden = __esm(() => {
+  init_host_settings();
+  init_log();
+  init_canvas_hidden();
+  init_hidden_tabs();
+  _pendingReturn = Promise.resolve();
+  writeHostHiddenIds = writeHostHiddenTabIds;
+  HOST_REWRITE_AT_MS = [1500, 4000, 8000];
+});
+
 // src/tabs/unhide-vanilla.ts
 function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -10630,14 +10818,14 @@ function startUnhideVanillaTabs() {
   const check = () => {
     if (stopped || !isLifecycleCurrent(generation))
       return;
-    let hostSettings;
+    let hostHiddenRaw;
     try {
-      hostSettings = refreshHostDrawerSettings();
+      hostHiddenRaw = readLiveHostHiddenTabIds() ?? refreshHostDrawerSettings()?.hiddenTabIds;
     } catch (err) {
       dlog("[tabs] refresh host settings for unhide failed", String(err));
       return;
     }
-    const hostHidden = normalizeHiddenIds(hostSettings?.hiddenTabIds);
+    const hostHidden = normalizeHiddenIds(hostHiddenRaw);
     for (const id of hostHidden)
       pendingModelUnhideIds.add(id);
     if (hostHidden.length > 0) {
@@ -10647,7 +10835,7 @@ function startUnhideVanillaTabs() {
         dlog("[tabs] sync hidden tabs during unhide failed", String(err));
       }
       try {
-        if (isHostDrawerSettingsWritable() && patchHostDrawerSettings({ hiddenTabIds: [] })) {
+        if (writeLiveHostHiddenTabIds([]) || isHostDrawerSettingsWritable() && patchHostDrawerSettings({ hiddenTabIds: [] })) {
           dlog("[tabs] cleared Lumiverse hidden-tab list via store");
           reconcileOwnedHiddenTabs();
           return;
@@ -10663,6 +10851,7 @@ function startUnhideVanillaTabs() {
         request.then((ok) => {
           if (ok && !stopped && isLifecycleCurrent(generation)) {
             dlog("[tabs] cleared Lumiverse hidden-tab list via settings API");
+            Promise.resolve().then(() => (init_adopt_host_hidden(), {})).then((m) => waitForHostTabs(hostHidden, () => !stopped && isLifecycleCurrent(generation), () => writeHostDrawerSettingsViaApi({ hiddenTabIds: [] }), false));
           }
         }).finally(() => {
           if (apiWrite === controller) {
@@ -10683,12 +10872,12 @@ function startUnhideVanillaTabs() {
       check();
       let latest;
       try {
-        latest = refreshHostDrawerSettings();
+        latest = readLiveHostHiddenTabIds() ?? refreshHostDrawerSettings()?.hiddenTabIds;
       } catch (err) {
         dlog("[tabs] refresh host settings before Configure failed", String(err));
         return;
       }
-      if (normalizeHiddenIds(latest?.hiddenTabIds).length === 0) {
+      if (normalizeHiddenIds(latest).length === 0) {
         await waitForPaint();
         return;
       }
@@ -10727,6 +10916,10 @@ function startUnhideVanillaTabs() {
   _activeStop = stop;
   check();
   timer = setInterval(check, CHECK_INTERVAL_MS);
+  readHostDrawerSettingsViaApi().then(() => {
+    if (!stopped && isLifecycleCurrent(generation))
+      check();
+  });
   return stop;
 }
 var CHECK_INTERVAL_MS = 1000, CONFIGURE_READY_TIMEOUT_MS = 3500, _activeStop = null, _ensureBeforeConfigure = null;
@@ -28523,6 +28716,7 @@ init_state();
 init_registry();
 init_mode_reveal();
 init_cleanup();
+init_adopt_host_hidden();
 init_main_persist();
 init_mobile_exclusion();
 init_drawer_sync();
@@ -29963,6 +30157,9 @@ function setup(ctx) {
   });
   registerCleanup(unsuppressMainDrawer);
   registerCleanup(cancelModeReveal);
+  registerCleanup(() => returnHiddenTabsToHost({
+    unhideVanillaTabs: () => !!getSettings().unhideVanillaTabs
+  }));
   registerCleanup(resetCanvasHiddenTabIds);
   registerCleanup(cancelScheduledHiddenTabsSync);
   const flushOnUnload = () => {
@@ -30119,6 +30316,9 @@ function setup(ctx) {
     dlog(`drawerObserver.start`);
     drawerObserver.start();
     dlog(`drawerObserver.start done`);
+    registerCleanup(startHostHiddenAdoption({
+      unhideVanillaTabs: () => !!getSettings().unhideVanillaTabs
+    }));
     dlog(`initSecondaryDrawer`);
     initSecondaryDrawer(ctx);
     dlog(`initSecondaryDrawer done`);
