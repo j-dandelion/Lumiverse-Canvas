@@ -23733,8 +23733,10 @@ function isSettingsHydrated() {
 }
 function hydrateSettings(raw) {
   const merged = mergeCanvasSettings(raw ?? null);
+  _mobileLocationOverride = false;
   if (_mobileViewportActive && isTaskbarModeEnabled(merged) && merged.drawerLocation === "sides") {
     merged.drawerLocation = merged.lastHorizontalDrawerLocation;
+    _mobileLocationOverride = true;
   }
   _settings = normalizeCanvasSettings(merged);
   _hydrated = true;
@@ -23743,7 +23745,7 @@ function setMobileViewportActive(active) {
   _mobileViewportActive = active;
   if (!active || !_hydrated || !isTaskbarModeEnabled() || _settings.drawerLocation !== "sides")
     return;
-  setSettings({ drawerLocation: _settings.lastHorizontalDrawerLocation });
+  setSettings({});
 }
 function setSettings(patch) {
   const prev = _settings;
@@ -23792,11 +23794,14 @@ function setSettings(patch) {
     next.osChromePrefs = { ...prefs };
   }
   let normalized = normalizeCanvasSettings(next);
+  if (patch.drawerLocation !== undefined)
+    _mobileLocationOverride = false;
   if (_mobileViewportActive && isTaskbarModeEnabled(normalized) && normalized.drawerLocation === "sides") {
     normalized = normalizeCanvasSettings({
       ...normalized,
       drawerLocation: normalized.lastHorizontalDrawerLocation
     });
+    _mobileLocationOverride = true;
   }
   beginModeReveal(prev, normalized);
   _settings = normalized;
@@ -23833,7 +23838,7 @@ function fireSettingsSave() {
   logPersistSave("persistSettings:debounce", { settings: _settings }, {
     loadInProgress: isLoadInProgress()
   });
-  saveSettingsToDisk(_settings).then((r) => {
+  saveSettingsToDisk(getPersistableSettings()).then((r) => {
     if (r.status === "error") {
       console.warn("[canvas] saveSettingsToDisk failed:", r.reason);
       scheduleSettingsRetry();
@@ -23906,7 +23911,10 @@ function cancelSettingsSave() {
   _settingsDirty = false;
   _settingsRetryCount = 0;
 }
-var _settings, _lastLoadedLayout = null, _saveSettingsTimer = null, _hydrated = false, _mobileViewportActive = false, _settingsDirty = false, _settingsRetryTimer = null, _settingsRetryCount = 0, _maxSettingsSaveRetries = 2, SETTINGS_RETRY_MS = 1000, _singleLayout = null, _dualLayout = null, _osSingleLayout = null, _osDualLayout = null, _panelRefresh = null;
+function getPersistableSettings() {
+  return _mobileLocationOverride ? { ..._settings, drawerLocation: "sides" } : _settings;
+}
+var _settings, _lastLoadedLayout = null, _saveSettingsTimer = null, _hydrated = false, _mobileViewportActive = false, _mobileLocationOverride = false, _settingsDirty = false, _settingsRetryTimer = null, _settingsRetryCount = 0, _maxSettingsSaveRetries = 2, SETTINGS_RETRY_MS = 1000, _singleLayout = null, _dualLayout = null, _osSingleLayout = null, _osDualLayout = null, _panelRefresh = null;
 var init_state = __esm(() => {
   init_types();
   init_log();

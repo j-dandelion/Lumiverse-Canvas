@@ -42,6 +42,13 @@ let _hydrated = false
 /** Current strict mobile viewport state. setup() seeds this before settings
  * hydration and the mobile-cross listener keeps it current afterwards. */
 let _mobileViewportActive = false
+// True while the in-memory drawerLocation is the phone stand-in for a saved
+// 'sides' (LUMI-44: mobile taskbars use the last Top/Bottom edge, and a
+// desktop return keeps it in this window until a layout is picked). The
+// stand-in is never persisted: settings are shared by every device of the
+// account, so saving it would flip other desktops to Top/Bottom after a phone
+// visit. An explicit layout pick clears it.
+let _mobileLocationOverride = false
 /** A debounced/failed save is owed to disk; retried on failure and flushed on
  *  unload/teardown (N2 2026-09-19). */
 let _settingsDirty = false
@@ -202,8 +209,10 @@ export function isSettingsHydrated(): boolean { return _hydrated }
 
 export function hydrateSettings(raw: Partial<CanvasSettings> | null | undefined): void {
   const merged = mergeCanvasSettings(raw ?? null)
+  _mobileLocationOverride = false
   if (_mobileViewportActive && isTaskbarModeEnabled(merged) && merged.drawerLocation === 'sides') {
     merged.drawerLocation = merged.lastHorizontalDrawerLocation
+    _mobileLocationOverride = true
   }
   _settings = normalizeCanvasSettings(merged)
   _hydrated = true
@@ -214,7 +223,9 @@ export function hydrateSettings(raw: Partial<CanvasSettings> | null | undefined)
 export function setMobileViewportActive(active: boolean): void {
   _mobileViewportActive = active
   if (!active || !_hydrated || !isTaskbarModeEnabled() || _settings.drawerLocation !== 'sides') return
-  setSettings({ drawerLocation: _settings.lastHorizontalDrawerLocation })
+  // No drawerLocation in the patch: setSettings substitutes the remembered
+  // edge in memory and marks it as a non-persisted stand-in.
+  setSettings({})
 }
 
 export function setSettings(patch: Partial<CanvasSettings>): void {
@@ -297,10 +308,12 @@ export function setSettings(patch: Partial<CanvasSettings>): void {
   // Resolve the mobile edge only AFTER the destination mode is known. OS
   // normalization also enables the taskbar pair. Vanilla is the exception:
   // its tab row rides inside the drawer and its small edge handle reopens it.
+  if (patch.drawerLocation !== undefined) _mobileLocationOverride = false
   if (_mobileViewportActive && isTaskbarModeEnabled(normalized) && normalized.drawerLocation === 'sides') {
     normalized = normalizeCanvasSettings({
       ...normalized, drawerLocation: normalized.lastHorizontalDrawerLocation,
     })
+    _mobileLocationOverride = true
   }
   // Hide intermediate host activations before synchronous chrome teardown.
   beginModeReveal(prev, normalized)
@@ -350,7 +363,7 @@ function fireSettingsSave(): void {
   // saveSettingsToDisk now returns Promise<LoadResult<void>> (Task 11.2).
   // The debounced path is fire-and-forget; surface errors via console.warn
   // so a failed save is not silently swallowed.
-  saveSettingsToDisk(_settings).then((r) => {
+  saveSettingsToDisk(getPersistableSettings()).then((r) => {
     if (r.status === 'error') {
       // eslint-disable-next-line no-console
       console.warn('[canvas] saveSettingsToDisk failed:', r.reason)
@@ -446,4 +459,10 @@ export function cancelSettingsSave(): void {
   }
   _settingsDirty = false
   _settingsRetryCount = 0
+}
+
+/** Settings as saved: a phone stand-in edge is written as the 'sides' it
+ *  stands for, so a phone visit never changes what other devices load. */
+export function getPersistableSettings(): FullCanvasSettings {
+  return _mobileLocationOverride ? { ..._settings, drawerLocation: 'sides' } : _settings
 }
