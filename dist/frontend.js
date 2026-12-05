@@ -6330,7 +6330,9 @@ function observeExplicitHostNavigation() {
     return () => {};
   const generation = currentLifecycleGeneration();
   const wrapped = function(...args) {
-    if (!internalNavigation && isLifecycleCurrent(generation) && typeof args[0] === "string") {
+    const ev = typeof window !== "undefined" ? window.event : undefined;
+    const synthetic = !!ev && ev.isTrusted === false;
+    if (!internalNavigation && !synthetic && isLifecycleCurrent(generation) && typeof args[0] === "string") {
       const key = getHost()?.findKey(args[0]), model = getModel();
       if (key && model) {
         const side = model.secondary.includes(key) ? "secondary" : "primary";
@@ -15742,7 +15744,9 @@ function createAssignmentContextMenuItem(label, onClick, opts) {
   });
   return item;
 }
-function showOrganizationMenu(x, y, side, id, originatingTarget) {
+function showOrganizationMenu(x, y, clickedSide, id, originatingTarget) {
+  const live = getModel()?.organization;
+  const side = live?.primary.some((item) => itemId(item) === id) ? "primary" : live?.secondary.some((item) => itemId(item) === id) ? "secondary" : clickedSide;
   hideAssignmentMenu();
   _contextMenu = createAssignmentContextMenu();
   document.body.appendChild(_contextMenu);
@@ -16390,7 +16394,8 @@ async function browseFolder(side, id) {
 function toggleFolder(side, id) {
   const model = getModel();
   const open = side === "primary" ? isCanvasMainOpen() : isSecondarySidebarOpen();
-  const showing = !!model && model.folderBrowser?.[side] === id;
+  const folder = model ? folderFor(model, side, id) : null;
+  const showing = !!model && (model.folderBrowser?.[side] === id || !!folder?.children.some((ref) => ref.key === model.active[side]));
   if (open && showing && !isOsModeEnabled() && (!isMobileViewport() || isTaskbarModeEnabled())) {
     if (side === "primary")
       closeCanvasMainDrawer();
