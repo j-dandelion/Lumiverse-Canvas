@@ -28483,6 +28483,8 @@ function planModeRecovery(layout) {
     const slot = isOsModeEnabled() ? getOsDualLayoutSlot() : getDualLayoutSlot();
     if (!slot || !layoutHasTabs(slot))
       return null;
+    if (!Array.isArray(slot.detachedTabs) || slot.detachedTabs.length === 0)
+      return null;
     if (!slotResolves(slot, (id) => host.findKey(id) ?? null))
       return null;
     if (s.osMode && isMobileViewportLocal3())

@@ -71,7 +71,8 @@ function isMobileViewportLocal(): boolean {
  *     also excludes late-resolving DUAL boots whose top-level HAS
  *     detachedTabs from ever entering recovery (plan R2-2) — no peeking at
  *     dispatch internals needed.
- *  4. The entering slot (`osMode ? osDualLayout : dualLayout`) passes
+ *  4. The entering slot (`osMode ? osDualLayout : dualLayout`) holds at
+ *     least one second-drawer tab (`detachedTabs`), passes
  *     `layoutHasTabs` AND the unresolvable-slot check (`slotResolves` against
  *     the live host) with a non-null host. An all-unresolvable slot must NOT
  *     replace a live model (same rule as OS-enable restore, plan A2).
@@ -103,6 +104,11 @@ export function planModeRecovery(layout: unknown): LegacyLayout | null {
       | null
       | undefined
     if (!slot || !layoutHasTabs(slot)) return null
+    // A dual slot with nothing in the second drawer has nothing to recover:
+    // the top-level blob already holds the same single-shaped layout, only
+    // fresher. Restoring the older slot would throw away edits saved since
+    // it was written, such as a folder made with the second drawer empty.
+    if (!Array.isArray(slot.detachedTabs) || slot.detachedTabs.length === 0) return null
     if (!slotResolves(slot, (id) => host.findKey(id) ?? null)) return null
 
     if (s.osMode && isMobileViewportLocal()) return null

@@ -250,6 +250,9 @@ assertEqual(planModeRecovery(anomalyTop), null, 'C-5c: empty (null) dual slot �
 setDualLayoutSlot({ version: 't', tabOrder: [], detachedTabs: [] })
 assertEqual(planModeRecovery(anomalyTop), null, 'C-5c: zero-tab dual slot → null')
 
+setDualLayoutSlot({ ...dualSlot, detachedTabs: [] })
+assertEqual(planModeRecovery(anomalyTop), null, 'C-5f: dual slot with an empty second drawer → null (keeps fresher top-level)')
+
 setDualLayoutSlot({ version: 't', tabOrder: ['ghost-live-id'], detachedTabs: [], drawerSide: 'left' })
 assertEqual(planModeRecovery(anomalyTop), null, 'C-5d: all-unresolvable dual slot → null')
 setDualLayoutSlot(dualSlot)
