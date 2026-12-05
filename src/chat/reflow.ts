@@ -52,6 +52,7 @@ import { isHorizontalStrip, isTaskbarModeEnabled, getSettings } from '../setting
 import { TAB_LIST_WIDTH_PX, MAIN_MIRROR_WIDTH_VAR } from '../sidebar/styles'
 import { isMainMirrorActive, isCanvasMainOpen } from '../sidebar/main-mirror-drawer'
 import { isMainTabListPinActive } from '../sidebar/main-tab-pin'
+import { hasSecondaryAssignedTabs } from '../tabs/assignment'
 
 /** One-shot chat-column attr that suppresses the margin transition for the
  *  FIRST margin application of a given chat element (boot restore / late chat
@@ -272,7 +273,10 @@ export function computeContentLaneInsets(): {
     ? parseFloat(document.documentElement.style.getPropertyValue(SECONDARY_WIDTH_VAR)) || 420
     : 0
   const secStrip =
-    !isHorizontalStrip() && !secOpen && isTaskbarModeEnabled() && getSecondaryTabList()
+    !isHorizontalStrip() && !secOpen && isTaskbarModeEnabled() && getSecondaryTabList() &&
+    // Same gate as applyTabListPin: an empty secondary never shows its
+    // strip, so it must not reserve a 56px gutter either.
+    hasSecondaryAssignedTabs()
       ? TAB_LIST_WIDTH_PX
       : 0
 

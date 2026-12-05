@@ -20445,7 +20445,7 @@ function computeContentLaneInsets() {
   const mainStrip = !isHorizontalStrip() && !mainOpen && isMainTabListPinActive() ? TAB_LIST_WIDTH_PX : 0;
   const secOpen = isSecondarySidebarOpen();
   const secDrawerW = secOpen ? parseFloat(document.documentElement.style.getPropertyValue(SECONDARY_WIDTH_VAR)) || 420 : 0;
-  const secStrip = !isHorizontalStrip() && !secOpen && isTaskbarModeEnabled() && getSecondaryTabList() ? TAB_LIST_WIDTH_PX : 0;
+  const secStrip = !isHorizontalStrip() && !secOpen && isTaskbarModeEnabled() && getSecondaryTabList() && hasSecondaryAssignedTabs() ? TAB_LIST_WIDTH_PX : 0;
   const leftMargin = Math.max(mainSide === "left" ? mainStrip : secStrip, mainSide === "left" ? mainOpen ? Math.max(0, mainDrawerW - dock.left) : 0 : secOpen ? Math.max(0, secDrawerW - dock.left) : 0);
   const rightMargin = Math.max(mainSide === "right" ? mainStrip : secStrip, mainSide === "right" ? mainOpen ? Math.max(0, mainDrawerW - dock.right) : 0 : secOpen ? Math.max(0, secDrawerW - dock.right) : 0);
   const mainOnLeft = mainSide === "left";
@@ -20576,6 +20576,7 @@ var init_reflow = __esm(() => {
   init_styles();
   init_main_mirror_drawer();
   init_main_tab_pin();
+  init_assignment();
 });
 
 // src/resize/handles.ts
