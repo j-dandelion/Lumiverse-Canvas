@@ -449,6 +449,9 @@ function getMainDrawerWidth() {
 function setHostBridgeContext(ctx) {
   _setupCtx = ctx;
 }
+function getHostBridgeContext() {
+  return _setupCtx;
+}
 function resolveCtx() {
   if (_setupCtx)
     return _setupCtx;
@@ -4778,6 +4781,31 @@ var init_folder_icons = __esm(() => {
   allowedAttrs = new Set(["d", "points", "cx", "cy", "r", "x", "y", "x1", "y1", "x2", "y2", "width", "height", "rx", "ry", "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "fill-rule", "clip-rule", "opacity", "fill-opacity", "stroke-opacity"]);
 });
 
+// src/dom/new-id.ts
+function newOrganizationId() {
+  const ctx = getHostBridgeContext();
+  try {
+    const id = ctx?.uuid?.v4?.();
+    if (typeof id === "string" && id)
+      return id;
+  } catch {}
+  return uuidV4FromRandomValues();
+}
+function uuidV4FromRandomValues() {
+  const bytes = new Uint8Array(16);
+  const c = globalThis.crypto;
+  if (c?.getRandomValues)
+    c.getRandomValues(bytes);
+  else
+    for (let i = 0;i < 16; i++)
+      bytes[i] = Math.floor(Math.random() * 256);
+  bytes[6] = bytes[6] & 15 | 64;
+  bytes[8] = bytes[8] & 63 | 128;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+var init_new_id = () => {};
+
 // node_modules/preact/jsx-runtime/dist/jsxRuntime.module.js
 function u3(e, t, n, o, i, u) {
   t || (t = {});
@@ -4887,7 +4915,7 @@ function ConfigureOrganization(props) {
     });
   };
   const create = (type) => {
-    const id = crypto.randomUUID();
+    const id = newOrganizationId();
     const item = type === "folder" ? { type, id, name: "Folder", icon: "folder", view: "list", children: [] } : { type, id };
     if (type === "folder")
       setExpanded(new Set([...expanded, id]));
@@ -5331,6 +5359,7 @@ var init_configure_organization = __esm(() => {
   init_state();
   init_dispatch();
   init_folder_icons();
+  init_new_id();
   init_jsxRuntime_module();
 });
 
