@@ -1,7 +1,7 @@
 import type { LayoutModel, TabKey, Side, DrawerSide, HostTabEntry, ObservedWorld } from './model'
 import { normalizeOrganization, organizationFor, references, sanitizeOrganization, folderFor, itemId, relocateOrganizationItem } from './organization'
 import type { Intent } from './intents'
-import { listForSide, isHidden, visibleToAbsoluteIndex, activeAfterRemoval, keyExists, sideOfKey } from './select'
+import { listForSide, isHidden, visibleToAbsoluteIndex, activeAfterRemoval, keyExists, sideOfKey, visibleCount } from './select'
 
 function removeFrom(list: readonly TabKey[], key: TabKey): TabKey[] {
   return list.filter(k => k !== key)
@@ -79,6 +79,13 @@ function applyMove(model: LayoutModel, key: TabKey, to: Side, index: number, act
 
   if (activateDest && !isHidden(next, key)) {
     next = { ...next, active: { ...next.active, [to]: key } }
+  }
+
+  // Moving the last visible tab out of the second drawer must close it;
+  // otherwise an open, empty drawer shell stays on screen (title of the
+  // departed tab, blank body, chat still pushed aside).
+  if (from === 'secondary' && from !== to && next.drawers.secondary.open && visibleCount(next, 'secondary') === 0) {
+    next = { ...next, drawers: { ...next.drawers, secondary: { ...next.drawers.secondary, open: false } } }
   }
 
   return next

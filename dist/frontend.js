@@ -894,6 +894,9 @@ function sideOfKey(model, key) {
     return "secondary";
   return null;
 }
+function visibleCount(model, side) {
+  return visibleKeys(model, side).length;
+}
 
 // src/core/reduce.ts
 function removeFrom(list, key) {
@@ -956,6 +959,9 @@ function applyMove(model, key, to, index, activateDest) {
   }
   if (activateDest && !isHidden(next, key)) {
     next = { ...next, active: { ...next.active, [to]: key } };
+  }
+  if (from === "secondary" && from !== to && next.drawers.secondary.open && visibleCount(next, "secondary") === 0) {
+    next = { ...next, drawers: { ...next.drawers, secondary: { ...next.drawers.secondary, open: false } } };
   }
   return next;
 }

@@ -1242,6 +1242,26 @@ function testNoOpIdentity() {
 }
 
 test_edge_cases()
+
+// Moving the last visible tab out of the second drawer closes it, so no
+// empty open drawer shell is left behind (Jared, 2026-12-05).
+function test_lastSecondaryMoveClosesDrawer() {
+  const m = modelWith({ primary: [PROFILE], secondary: [WEAVER, CORTEX], activeSecondary: WEAVER, secondaryOpen: true })
+  const one = reduce(m, { t: 'move', key: WEAVER, to: 'primary', index: 0, activateDest: false })
+  assertEqual(one.drawers.secondary.open, true, 'second drawer stays open while a tab remains')
+  const two = reduce(one, { t: 'move', key: CORTEX, to: 'primary', index: 0, activateDest: false })
+  assertEqual(two.drawers.secondary.open, false, 'moving the last tab out closes the second drawer')
+  assertEqual(two.secondary.length, 0, 'second drawer is empty')
+  // Only hidden tabs left also counts as empty.
+  const h = modelWith({ primary: [PROFILE], secondary: [WEAVER, CORTEX], hidden: [CORTEX], activeSecondary: WEAVER, secondaryOpen: true })
+  const h2 = reduce(h, { t: 'move', key: WEAVER, to: 'primary', index: 0, activateDest: false })
+  assertEqual(h2.drawers.secondary.open, false, 'only hidden tabs left: second drawer closes')
+  // Main drawer is untouched by the rule.
+  const p = modelWith({ primary: [PROFILE], secondary: [WEAVER], primaryOpen: true })
+  const p2 = reduce(p, { t: 'move', key: PROFILE, to: 'secondary', index: 0, activateDest: false })
+  assertEqual(p2.drawers.primary.open, true, 'main drawer open state is not changed')
+}
+test_lastSecondaryMoveClosesDrawer()
 testNoOpIdentity()
 
 // ═══════════════════════════════════════════════════════════════════
