@@ -76,7 +76,13 @@ export function observeExplicitHostNavigation(): () => void {
   if (!api?.setState || typeof original !== 'function') return () => {}
   const generation = currentLifecycleGeneration()
   const wrapped = function (this: unknown, ...args: unknown[]) {
-    if (!internalNavigation && isLifecycleCurrent(generation) && typeof args[0] === 'string') {
+    // A programmatic button.click() (Canvas parking a tab's content, e.g. the
+    // remembered leaf while restoring a folder browser on boot) arrives as an
+    // untrusted event. Only a real user action or an SDK call counts as the
+    // explicit navigation that leaves the folder browser.
+    const ev = typeof window !== 'undefined' ? (window as { event?: Event }).event : undefined
+    const synthetic = !!ev && ev.isTrusted === false
+    if (!internalNavigation && !synthetic && isLifecycleCurrent(generation) && typeof args[0] === 'string') {
       const key = getHost()?.findKey(args[0]), model = getModel()
       if (key && model) {
         const side = model.secondary.includes(key) ? 'secondary' : 'primary'
