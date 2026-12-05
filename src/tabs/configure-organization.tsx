@@ -8,6 +8,7 @@ import type { Side } from '../core/model'
 import { getHost } from '../recon/dispatch'
 import type { CatalogTab } from './configure-catalog'
 import { folderIconSvg, FOLDER_ICONS, parseCustomSvg } from './folder-icons'
+import { newOrganizationId } from '../dom/new-id'
 
 function Icon(props: { name: 'plus' | 'grip' | 'more' | 'right' | 'down' | 'up' | 'swap' | 'trash' }) {
   const paths = { plus: 'M12 5v14M5 12h14', more: 'M5 12h.01M12 12h.01M19 12h.01', right: 'm9 6 6 6-6 6', down: 'm6 9 6 6 6-6', up: 'm6 15 6-6 6 6', swap: 'M3 7h18l-4-4M21 17H3l4 4', trash: 'M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7', grip: '' }
@@ -74,7 +75,7 @@ export function ConfigureOrganization(props: {
     })
   }
   const create = (type: 'folder' | 'divider') => {
-    const id = crypto.randomUUID()
+    const id = newOrganizationId()
     const item: OrganizationItem = type === 'folder' ? { type, id, name: 'Folder', icon: 'folder', view: 'list', children: [] } : { type, id }
     if (type === 'folder') setExpanded(new Set([...expanded, id]))
     onChange({ ...organization, [side]: [...organization[side], item] })
