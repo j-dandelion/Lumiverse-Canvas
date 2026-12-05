@@ -28124,8 +28124,8 @@ function adoptNativeOrganization(layout, host) {
   const native = findHostStoreApi()?.getState?.()?.drawerSettings ?? refreshHostDrawerSettings();
   const raw = Array.isArray(native?.layout) ? native.layout : [];
   const fingerprint = JSON.stringify(raw);
-  const baseline = typeof native?.canvasOrganizationProjection === "string" ? native.canvasOrganizationProjection : saved.nativeOrganizationProjection ?? saved.nativeOrganizationBaseline;
-  const changedOutside = baseline !== undefined && fingerprint !== baseline;
+  const known = typeof native?.canvasOrganizationProjection === "string" ? [native.canvasOrganizationProjection] : [saved.nativeOrganizationProjection, saved.nativeOrganizationBaseline].filter((v) => typeof v === "string");
+  const changedOutside = known.length > 0 && !known.includes(fingerprint);
   if (changedOutside || !saved.organization) {
     model = reduce(model, { t: "setOrganization", organization: raw.length || changedOutside ? importNativeOrganization(raw.length ? raw : (native?.tabOrder ?? []).map((tabId) => ({ type: "tab", tabId })), model, (id) => host.findKey(id)) : normalizeOrganization(model) });
   }

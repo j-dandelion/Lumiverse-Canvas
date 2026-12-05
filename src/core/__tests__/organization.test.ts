@@ -176,3 +176,21 @@ test('native folded second-drawer containers cannot replace or duplicate the pro
   expect(imported.primary).toContainEqual({ type: 'tab', key: b })
   expect(imported.primary).toContainEqual({ type: 'tab', tabId: 'spindle:late:tab:late' })
 })
+
+test('reload while enabled keeps main-drawer folders when the host layout is untouched', () => {
+  // Normal enabled session: Canvas never wrote the host layout, so it is still
+  // what Canvas last observed (`[]`), while the saved projection holds folders.
+  const saved = serializeModelToLayout({ ...model(), nativeOrganizationBaseline: '[]' }, resolve, 'test')
+  expect(saved.nativeOrganizationProjection).not.toBe('[]')
+  __setHostSetSettingForTest(() => {}, { layout: [], tabOrder: ['profile', 'lorebook', 'regex'] })
+  const adopted = adoptNativeOrganization(saved, nativeHost())
+  expect(adopted.organization).toEqual(saved.organization)
+  __setHostSetSettingForTest(null); clearHostSettingsCache()
+})
+test('an edit in native Configure Tabs is still adopted without the host marker', () => {
+  const saved = serializeModelToLayout({ ...model(), nativeOrganizationBaseline: '[]' }, resolve, 'test')
+  __setHostSetSettingForTest(() => {}, { layout: [{ type: 'folder', id: 'native-new', name: 'Native', children: ['lorebook'] }] })
+  const adopted = adoptNativeOrganization(saved, nativeHost())
+  expect(adopted.organization?.primary.some(item => item.type === 'folder' && item.id === 'native-new')).toBe(true)
+  __setHostSetSettingForTest(null); clearHostSettingsCache()
+})

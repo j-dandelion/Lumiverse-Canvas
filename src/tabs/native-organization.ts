@@ -13,8 +13,17 @@ export function adoptNativeOrganization(layout: unknown, host: HostPort): Legacy
   const native = findHostStoreApi()?.getState?.()?.drawerSettings as import('../dom/host-settings').HostDrawerSettings | undefined ?? refreshHostDrawerSettings()
   const raw = Array.isArray(native?.layout) ? native.layout : []
   const fingerprint = JSON.stringify(raw)
-  const baseline = typeof native?.canvasOrganizationProjection === 'string' ? native.canvasOrganizationProjection : saved.nativeOrganizationProjection ?? saved.nativeOrganizationBaseline
-  const changedOutside = baseline !== undefined && fingerprint !== baseline
+  // The host marker is written by Canvas's own disable projection, so when it
+  // exists it is the exact value to compare against. Without it, the native
+  // layout is unchanged if it still equals EITHER what Canvas last observed
+  // from the host (baseline) OR what Canvas last projected. Comparing against
+  // the projection alone treated an untouched host layout (usually `[]`, since
+  // Canvas only writes it on disable) as an outside edit on every boot, and
+  // the re-import wiped main-drawer folders and dividers.
+  const known = typeof native?.canvasOrganizationProjection === 'string'
+    ? [native.canvasOrganizationProjection]
+    : [saved.nativeOrganizationProjection, saved.nativeOrganizationBaseline].filter((v): v is string => typeof v === 'string')
+  const changedOutside = known.length > 0 && !known.includes(fingerprint)
   if (changedOutside || !saved.organization) {
     model = reduce(model, { t: 'setOrganization', organization: raw.length || changedOutside ? importNativeOrganization(raw.length ? raw : (native?.tabOrder ?? []).map((tabId: string) => ({ type: 'tab', tabId })), model, id => host.findKey(id)) : normalizeOrganization(model) })
   }
