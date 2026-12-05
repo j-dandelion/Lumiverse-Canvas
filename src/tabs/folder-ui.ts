@@ -118,6 +118,20 @@ function selectableChildren(folder: Folder): string[] {
 }
 
 /** Diff only Canvas-owned strip nodes; native hidden mounting anchors stay untouched. */
+/**
+ * The drawer an organization item is in now. A strip node is created by the
+ * side that first rendered it, and a drag can carry that node into the other
+ * strip, so its listeners must not trust the side they were created with.
+ */
+function liveSideOf(id: string, fallback: Side): Side {
+  const org = getModel()?.organization
+  // Accepts an organization item id ('folder:<id>') or a bare folder id.
+  const matches = (item: { type: string; id?: string }) => itemId(item as never) === id || (item.type === 'folder' && item.id === id)
+  if (org?.primary.some(matches)) return 'primary'
+  if (org?.secondary.some(matches)) return 'secondary'
+  return fallback
+}
+
 export function renderOrganizationStrip(side: Side): void {
   const model = getModel(), host = getHost(); if (!model?.organization || !host) return
   const list = side === 'primary' ? getMainMirrorTabList() : getSecondaryTabList(); if (!list) return
@@ -159,12 +173,12 @@ export function renderOrganizationStrip(side: Side): void {
       node = document.createElement(item.type === 'folder' ? 'button' : 'div'); node.setAttribute('data-canvas-organization', id)
       if (item.type === 'folder') {
         const button = node as HTMLButtonElement; button.type = 'button'
-        button.addEventListener('click', ev => { ev.stopPropagation(); void toggleFolder(side, item.id) })
-        button.addEventListener('contextmenu', ev => { ev.preventDefault(); ev.stopPropagation(); void import('./tab-context-menu').then(m => m.showOrganizationMenu(ev.clientX, ev.clientY, side, id, button)) })
+        button.addEventListener('click', ev => { ev.stopPropagation(); void toggleFolder(liveSideOf(item.id, side), item.id) })
+        button.addEventListener('contextmenu', ev => { ev.preventDefault(); ev.stopPropagation(); void import('./tab-context-menu').then(m => m.showOrganizationMenu(ev.clientX, ev.clientY, liveSideOf(id, side), id, button)) })
         wireLongPress(button)
       } else {
         node.setAttribute('role', 'separator')
-        node.addEventListener('contextmenu', ev => { ev.preventDefault(); ev.stopPropagation(); void import('./tab-context-menu').then(m => m.showOrganizationMenu(ev.clientX, ev.clientY, side, id, node)) })
+        node.addEventListener('contextmenu', ev => { ev.preventDefault(); ev.stopPropagation(); void import('./tab-context-menu').then(m => m.showOrganizationMenu(ev.clientX, ev.clientY, liveSideOf(id, side), id, node)) })
         wireLongPress(node)
       }
     }

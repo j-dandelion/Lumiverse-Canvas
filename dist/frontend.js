@@ -16636,6 +16636,15 @@ function selectableChildren(folder) {
     return [];
   return folder.children.flatMap((ref) => ref.key && browserVisible(model, ref.key) && host.resolve(ref.key) && host.findKey(host.resolve(ref.key)) && !isGhostPresentationPending(ref.key) ? [ref.key] : []);
 }
+function liveSideOf(id, fallback) {
+  const org = getModel()?.organization;
+  const matches = (item) => itemId(item) === id || item.type === "folder" && item.id === id;
+  if (org?.primary.some(matches))
+    return "primary";
+  if (org?.secondary.some(matches))
+    return "secondary";
+  return fallback;
+}
 function renderOrganizationStrip(side) {
   const model = getModel(), host = getHost();
   if (!model?.organization || !host)
@@ -16685,12 +16694,12 @@ function renderOrganizationStrip(side) {
         button.type = "button";
         button.addEventListener("click", (ev) => {
           ev.stopPropagation();
-          toggleFolder(side, item.id);
+          toggleFolder(liveSideOf(item.id, side), item.id);
         });
         button.addEventListener("contextmenu", (ev) => {
           ev.preventDefault();
           ev.stopPropagation();
-          Promise.resolve().then(() => (init_tab_context_menu(), {})).then((m) => showOrganizationMenu(ev.clientX, ev.clientY, side, id, button));
+          Promise.resolve().then(() => (init_tab_context_menu(), {})).then((m) => showOrganizationMenu(ev.clientX, ev.clientY, liveSideOf(id, side), id, button));
         });
         wireLongPress(button);
       } else {
@@ -16698,7 +16707,7 @@ function renderOrganizationStrip(side) {
         node.addEventListener("contextmenu", (ev) => {
           ev.preventDefault();
           ev.stopPropagation();
-          Promise.resolve().then(() => (init_tab_context_menu(), {})).then((m) => showOrganizationMenu(ev.clientX, ev.clientY, side, id, node));
+          Promise.resolve().then(() => (init_tab_context_menu(), {})).then((m) => showOrganizationMenu(ev.clientX, ev.clientY, liveSideOf(id, side), id, node));
         });
         wireLongPress(node);
       }
