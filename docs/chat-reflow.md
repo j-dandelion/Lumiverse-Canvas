@@ -70,7 +70,7 @@ Not observed: drawer/mirror open width.
 ### CSS injection
 
 ```css
-[class*="_chatColumn_"] {
+html.sidebar-ux-chat-reflow [class*="_chatColumn_"] {
   margin-left: var(--sidebar-ux-chat-ml, 0px) !important;
   margin-right: var(--sidebar-ux-chat-mr, 0px) !important;
   transition: margin 0.35s cubic-bezier(0.4, 0, 0.2, 1) !important;
@@ -88,6 +88,32 @@ class+attr weight and may be injected later; the guards also lift it above Theme
 Studio's `:where(...) !important` tier. The `html.sidebar-ux-welcome-reflow` root
 class is the setting gate (added/cleared by `updateChatReflow`), so the shared sheet
 never touches Landing while `welcomeReflow` is off.
+
+The chat rules are gated the same way by `html.sidebar-ux-chat-reflow`
+(`CHAT_REFLOW_CLASS`), added by `updateChatReflow` while `chatReflow` is on and
+removed by `clearChatMargins()`. Before this gate, `chatReflow` off +
+`welcomeReflow` on kept the sheet mounted and forced the chat column's margins to
+`0px !important`, overriding Lumiverse's own `.chatColumnCentered`.
+
+### Sync with Lumiverse "Center chat when the sidebar is open"
+
+The setting is labeled **Smoother chat centering** (key still `chatReflow`). It is
+kept in two-way sync with the host's `centerChatWithSidebar` by
+`src/chat/host-center-sync.ts` (host bridge in `src/dom/host-settings.ts`):
+
+| Event | Effect |
+| --- | --- |
+| Canvas OFF to ON | Remember host value in `hostCenterChatBeforeReflow`, set host ON. |
+| Canvas ON to OFF | Put host back to `hostCenterChatBeforeReflow`, clear it. |
+| Host ON to OFF | Remember `chatReflow` in `chatReflowBeforeHostCenterOff`; turn Canvas OFF if it was on. |
+| Host OFF to ON | If `chatReflowBeforeHostCenterOff` is true, turn Canvas back ON. |
+| Boot, Canvas ON | No record yet: record host value, set host ON. Host OFF with record `false`: set host ON again (a disable reverted it). Host OFF with record `true`: follow the host OFF. |
+| Canvas disable | Host back to `hostCenterChatBeforeReflow` (settings are not saved during teardown). |
+
+Our own host writes are ignored when their echo arrives (1.5 s window), and Canvas
+changes made in response to the host never write back. Both bookkeeping fields
+persist in `settings.json`. The feature is `unconditional` so the host watcher runs
+while `chatReflow` is off.
 
 ### Margin calculation (`updateChatReflow`)
 

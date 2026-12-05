@@ -15,7 +15,7 @@ import { getMainSidebar, getMainPanel, getMainWrapper } from './lumiverse'
 import { getFiberFromElement } from './fiber'
 import { dlog } from '../debug/log'
 import * as hostStore from '../store'
-import { findStoreData, getStoreSnapshot } from '../store'
+import { findStoreData, getStoreSnapshot, findHostStoreApi, callHostStoreAction } from '../store'
 
 // ── Types ──
 
@@ -493,4 +493,60 @@ export function clearHostSettingsCache(): void {
   _cacheTimestamp = 0
   _drawerSettingsFromFiber = false
   _testSetSetting = null
+}
+
+// ── Lumiverse "Center chat when the sidebar is open" bridge ──
+//
+// Host setting key `centerChatWithSidebar` (boolean, default false). The
+// host's ChatView adds `.chatColumnCentered` while it is on. Canvas's
+// "Smoother chat centering" (`chatReflow`) keeps it in two-way sync; see
+// src/chat/host-center-sync.ts.
+
+const CENTER_CHAT_KEY = 'centerChatWithSidebar'
+
+type SubscribableStore = {
+  getState?: () => Record<string, unknown> | null
+  subscribe?: (listener: (state: Record<string, unknown>) => void) => () => void
+}
+
+/** Current host value, or null when the host store is not reachable. */
+export function readHostCenterChatWithSidebar(): boolean | null {
+  const v = findHostStoreApi()?.getState?.()?.[CENTER_CHAT_KEY]
+  return typeof v === 'boolean' ? v : null
+}
+
+/**
+ * Write the host value. Prefers the host's own `setSetting` action (live
+ * store update + the host's PUT), and falls back to the settings API
+ * (`PUT /api/v1/settings/centerChatWithSidebar`, the server then broadcasts
+ * SETTINGS_UPDATED so open pages pick it up).
+ */
+export async function writeHostCenterChatWithSidebar(value: boolean): Promise<boolean> {
+  if (callHostStoreAction('setSetting', CENTER_CHAT_KEY, value)) return true
+  try {
+    const doFetch = _settingsApiFetch ?? ((url: string, init?: RequestInit) => fetch(url, init))
+    const res = await doFetch(`/api/v1/settings/${CENTER_CHAT_KEY}`, {
+      method: 'PUT',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ value }),
+    })
+    return res.ok
+  } catch (err) {
+    dlog('writeHostCenterChatWithSidebar: failed', String(err))
+    return false
+  }
+}
+
+/** Call `onChange` on every host transition of the setting. */
+export function subscribeHostCenterChatWithSidebar(onChange: (value: boolean) => void): () => void {
+  const api = findHostStoreApi() as SubscribableStore | null
+  if (!api?.subscribe) return () => {}
+  let last = readHostCenterChatWithSidebar()
+  return api.subscribe((state) => {
+    const v = state?.[CENTER_CHAT_KEY]
+    if (typeof v !== 'boolean' || v === last) return
+    last = v
+    onChange(v)
+  })
 }
