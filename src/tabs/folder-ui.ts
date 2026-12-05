@@ -75,15 +75,18 @@ export async function browseFolder(side: Side, id: string): Promise<void> {
   renderFolders()
 }
 /**
- * Folder button click. Clicking the folder that is already open in its
- * drawer closes the drawer, the same toggle a tab button has; any other
+ * Folder button click. Clicking the folder that is already showing in its
+ * open drawer (its browser, or one of its tabs) closes the drawer, the same toggle a tab button has; any other
  * click browses the folder. Mobile keeps the tab buttons' rule: tap-close
  * only with the pinned taskbar strip, which keeps the drawer reopenable.
  */
 export function toggleFolder(side: Side, id: string): Promise<void> {
   const model = getModel()
   const open = side === 'primary' ? isCanvasMainOpen() : isSecondarySidebarOpen()
-  const showing = !!model && model.folderBrowser?.[side] === id
+  // Same rule as the folder button's highlight: the folder counts as showing
+  // while its browser is open OR one of its tabs is the active tab.
+  const folder = model ? folderFor(model, side, id) : null
+  const showing = !!model && (model.folderBrowser?.[side] === id || !!folder?.children.some(ref => ref.key === model.active[side]))
   if (open && showing && !isOsModeEnabled() && (!isMobileViewport() || isTaskbarModeEnabled())) {
     if (side === 'primary') closeCanvasMainDrawer(); else closeSecondarySidebar()
     renderFolders()
