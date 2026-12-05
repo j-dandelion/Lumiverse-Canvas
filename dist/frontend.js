@@ -16394,8 +16394,7 @@ async function browseFolder(side, id) {
 function toggleFolder(side, id) {
   const model = getModel();
   const open = side === "primary" ? isCanvasMainOpen() : isSecondarySidebarOpen();
-  const folder = model ? folderFor(model, side, id) : null;
-  const showing = !!model && (model.folderBrowser?.[side] === id || !!folder?.children.some((ref) => ref.key === model.active[side]));
+  const showing = !!model && model.folderBrowser?.[side] === id;
   if (open && showing && !isOsModeEnabled() && (!isMobileViewport() || isTaskbarModeEnabled())) {
     if (side === "primary")
       closeCanvasMainDrawer();
