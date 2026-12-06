@@ -20883,6 +20883,23 @@ function frame() {
       resolve();
   });
 }
+async function stripLayoutStable(capMs = 400) {
+  if (typeof document === "undefined" || typeof document.querySelectorAll !== "function")
+    return;
+  const snapshot = () => Array.from(document.querySelectorAll(".sidebar-ux-tab-list-pin-host, .sidebar-ux-main-tab-mirror-btn, .sidebar-ux-secondary-wrapper")).map((el) => {
+    const r = el.getBoundingClientRect();
+    return `${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)},${Math.round(r.height)}`;
+  }).join(";");
+  const started = Date.now();
+  let last = snapshot();
+  let stableFrames = 0;
+  while (stableFrames < 3 && Date.now() - started < capMs) {
+    await frame();
+    const next = snapshot();
+    stableFrames = next === last ? stableFrames + 1 : 0;
+    last = next;
+  }
+}
 function finishModeReveal() {
   const session = _session;
   if (!session)
@@ -20924,6 +20941,9 @@ function finishModeReveal() {
         syncDrawerTabSettings();
         reconcileChromeLocations();
         await Promise.race([frame().then(frame), session.ended]);
+        if (_session !== session)
+          return;
+        await Promise.race([stripLayoutStable(), session.ended]);
         if (_session !== session)
           return;
         if (revision !== session.revision || session.work.size > 0)
@@ -21787,7 +21807,9 @@ function unsuppressMainDrawer() {
     clearTimeout(_unsuppressTimer);
     _unsuppressTimer = null;
   }
+  const released = _contentWatchReleased;
   stopContentSettleWatch();
+  released?.();
   stopPanelHideObserver();
   clearPanelBodyHide();
   document.documentElement.classList.remove(RESTORE_PENDING_CLASS);
@@ -21944,6 +21966,7 @@ function resolveMainPanelBody() {
   return document.querySelector('[class*="_panelContent_"]');
 }
 function stopContentSettleWatch() {
+  _contentWatchReleased = null;
   if (_contentSettleObserver) {
     _contentSettleObserver.disconnect();
     _contentSettleObserver = null;
@@ -21978,6 +22001,7 @@ function startContentSettleWatch(onSettled) {
     stopContentSettleWatch();
     onSettled(reason);
   };
+  _contentWatchReleased = () => settle("released");
   const root = resolveContentSettleRoot();
   if (!root) {
     _contentFallbackTimer = setTimeout(() => settle("fallback"), RESTORE_CONTENT_FALLBACK_MS);
@@ -22357,7 +22381,7 @@ function stopMainDrawerPersistence() {
   document.getElementById(RESTORE_GUARD_STYLE_ID)?.remove();
   _wrapper = null;
 }
-var UNSUPPRESS_TIMEOUT_MS = 3000, RESTORE_TAB_CLICK_MS = 0, RESTORE_PENDING_CLASS = "sidebar-ux-main-restore-pending", RESTORE_GUARD_STYLE_ID = "sidebar-ux-main-restore-guard", REVEAL_HOLD_CLASS = "sidebar-ux-main-reveal-hold", REVEAL_IN_CLASS = "sidebar-ux-main-reveal-in", REVEAL_IN_MAIN_HOST_CLASS = "sidebar-ux-main-reveal-in-host", REVEAL_IN_MS = 180, _revealHolds = 0, _revealInTimer = null, SECONDARY_PLACEMENT_HOLD_CLASS = "sidebar-ux-secondary-placement-hold", SECONDARY_REVEAL_IN_CLASS = "sidebar-ux-secondary-reveal-in", _secondaryPlacementHolds = 0, _secondaryRevealTimer = null, RESTORE_HOST_STABLE_POLLS = 2, RESTORE_CONTENT_QUIET_MS = 40, RESTORE_CONTENT_FALLBACK_MS = 50, _wrapper = null, _classObserver = null, _stopped = true, _unsuppressTimer = null, _panelHideObserver = null, _panelHideRaf = null, _contentSettleObserver = null, _contentQuietTimer = null, _contentFallbackTimer = null, PANEL_BODY_HIDE_SELECTOR, RESTORE_TAB_POLL_MAX = 50, RESTORE_TAB_POLL_MS = 16;
+var UNSUPPRESS_TIMEOUT_MS = 3000, RESTORE_TAB_CLICK_MS = 0, RESTORE_PENDING_CLASS = "sidebar-ux-main-restore-pending", RESTORE_GUARD_STYLE_ID = "sidebar-ux-main-restore-guard", REVEAL_HOLD_CLASS = "sidebar-ux-main-reveal-hold", REVEAL_IN_CLASS = "sidebar-ux-main-reveal-in", REVEAL_IN_MAIN_HOST_CLASS = "sidebar-ux-main-reveal-in-host", REVEAL_IN_MS = 180, _revealHolds = 0, _revealInTimer = null, SECONDARY_PLACEMENT_HOLD_CLASS = "sidebar-ux-secondary-placement-hold", SECONDARY_REVEAL_IN_CLASS = "sidebar-ux-secondary-reveal-in", _secondaryPlacementHolds = 0, _secondaryRevealTimer = null, RESTORE_HOST_STABLE_POLLS = 2, RESTORE_CONTENT_QUIET_MS = 40, RESTORE_CONTENT_FALLBACK_MS = 50, _wrapper = null, _classObserver = null, _stopped = true, _unsuppressTimer = null, _panelHideObserver = null, _panelHideRaf = null, _contentSettleObserver = null, _contentQuietTimer = null, _contentFallbackTimer = null, PANEL_BODY_HIDE_SELECTOR, _contentWatchReleased = null, RESTORE_TAB_POLL_MAX = 50, RESTORE_TAB_POLL_MS = 16;
 var init_main_persist = __esm(() => {
   init_log();
   init_handles();

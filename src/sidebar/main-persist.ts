@@ -398,7 +398,10 @@ export function unsuppressMainDrawer(): void {
   // class first and the cleanup-chain unsuppress must not resurrect it.
   const wasPending = isMainDrawerRestorePending()
   if (_unsuppressTimer) { clearTimeout(_unsuppressTimer); _unsuppressTimer = null }
+  // The guard is coming off, so there is nothing left to wait for.
+  const released = _contentWatchReleased
   stopContentSettleWatch()
+  released?.()
   stopPanelHideObserver()
   clearPanelBodyHide()
   document.documentElement.classList.remove(RESTORE_PENDING_CLASS)
@@ -619,7 +622,16 @@ function resolveMainPanelBody(): HTMLElement | null {
   return document.querySelector('[class*="_panelContent_"]') as HTMLElement | null
 }
 
+/**
+ * Round 1 #5: settles the current content-settle waiter when the restore
+ * guard is lifted under it. unsuppressMainDrawer stops the shared watcher,
+ * which used to leave its waiter hanging until the hard timeout (the ~1s
+ * hold when an OS-mode window narrowed to phone size).
+ */
+let _contentWatchReleased: (() => void) | null = null
+
 function stopContentSettleWatch(): void {
+  _contentWatchReleased = null
   if (_contentSettleObserver) {
     _contentSettleObserver.disconnect()
     _contentSettleObserver = null
@@ -656,16 +668,17 @@ function resolveContentSettleRoot(): HTMLElement | null {
  * timeout fires (already-correct tab with no swap).
  */
 function startContentSettleWatch(
-  onSettled: (reason: 'mutation-quiet' | 'fallback') => void,
+  onSettled: (reason: 'mutation-quiet' | 'fallback' | 'released') => void,
 ): void {
   stopContentSettleWatch()
   let settled = false
-  const settle = (reason: 'mutation-quiet' | 'fallback') => {
+  const settle = (reason: 'mutation-quiet' | 'fallback' | 'released') => {
     if (settled) return
     settled = true
     stopContentSettleWatch()
     onSettled(reason)
   }
+  _contentWatchReleased = () => settle('released')
 
   const root = resolveContentSettleRoot()
   if (!root) {
