@@ -1328,6 +1328,11 @@ function nearbyOrganizationLeaf(before, after, side, removedId) {
   }
   return after[side].find((key) => selectable(key)) ?? null;
 }
+function closeEmptySecondary(next) {
+  if (!next.drawers.secondary.open || visibleCount(next, "secondary") > 0)
+    return next;
+  return { ...next, drawers: { ...next.drawers, secondary: { ...next.drawers.secondary, open: false } } };
+}
 function reduce(model, intent) {
   if (intent.t === "browseFolder") {
     if (intent.id && !folderFor(model, intent.side, intent.id))
@@ -1380,9 +1385,13 @@ function reduce(model, intent) {
     for (const side of ["primary", "secondary"])
       if (next.folderBrowser?.[side])
         next = { ...next, active: { ...next.active, [side]: null } };
+    if (model.secondary.length > 0)
+      next = closeEmptySecondary(next);
     return JSON.stringify(next) === JSON.stringify(model) ? model : next;
   }
   let next = reduceFlat(model, intent);
+  if (intent.t === "setHidden" && intent.hidden && next !== model)
+    next = closeEmptySecondary(next);
   if (intent.t === "setHidden" && keyExists(model, intent.key)) {
     const prior = model.closeHidden ?? [];
     const closeHidden = intent.hidden && intent.origin === "close" ? [...new Set([...prior, intent.key])] : prior.filter((key) => key !== intent.key);

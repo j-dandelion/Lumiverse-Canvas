@@ -493,6 +493,19 @@ function nearbyOrganizationLeaf(before: LayoutModel, after: LayoutModel, side: S
   return after[side].find(key => selectable(key)) ?? null
 }
 
+/**
+ * A second drawer left open with no visible tab shows an empty shell (the
+ * departed tab's title, a blank body, chat still pushed aside) and, since the
+ * open state persists, comes back that way after a reload. User edits that
+ * can empty it (hide, organization rewrite) close it, like applyMove does.
+ * Host syncs are deliberately NOT covered: a restore passes through a brief
+ * empty secondary while its tabs are still being placed.
+ */
+function closeEmptySecondary(next: LayoutModel): LayoutModel {
+  if (!next.drawers.secondary.open || visibleCount(next, 'secondary') > 0) return next
+  return { ...next, drawers: { ...next.drawers, secondary: { ...next.drawers.secondary, open: false } } }
+}
+
 export function reduce(model: LayoutModel, intent: Intent): LayoutModel {
   if (intent.t === 'browseFolder') {
     if (intent.id && !folderFor(model, intent.side, intent.id)) return model
@@ -534,9 +547,11 @@ export function reduce(model: LayoutModel, intent: Intent): LayoutModel {
       next = { ...next, active: { ...next.active, [side]: nearbyOrganizationLeaf(model, next, side, key), ...(next[other].includes(key) ? { [other]: key } : {}) }, ...(next[other].includes(key) ? { drawers: { ...next.drawers, [other]: { ...next.drawers[other], open: true } } } : {}) }
     }
     for (const side of ['primary', 'secondary'] as const) if (next.folderBrowser?.[side]) next = { ...next, active: { ...next.active, [side]: null } }
+    if (model.secondary.length > 0) next = closeEmptySecondary(next)
     return JSON.stringify(next) === JSON.stringify(model) ? model : next
   }
   let next = reduceFlat(model, intent)
+  if (intent.t === 'setHidden' && intent.hidden && next !== model) next = closeEmptySecondary(next)
   if (intent.t === 'setHidden' && keyExists(model, intent.key)) {
     const prior = model.closeHidden ?? []
     const closeHidden = intent.hidden && intent.origin === 'close' ? [...new Set([...prior, intent.key])] : prior.filter(key => key !== intent.key)

@@ -1262,6 +1262,30 @@ function test_lastSecondaryMoveClosesDrawer() {
   assertEqual(p2.drawers.primary.open, true, 'main drawer open state is not changed')
 }
 test_lastSecondaryMoveClosesDrawer()
+
+// Round 2 R2-2: hiding the last visible second-drawer tab, or an organization
+// rewrite that empties the drawer, closes it too.
+function test_lastSecondaryHideClosesDrawer() {
+  const m = modelWith({ primary: [PROFILE], secondary: [WEAVER, CORTEX], activeSecondary: WEAVER, secondaryOpen: true })
+  const one = reduce(m, { t: 'setHidden', key: WEAVER, hidden: true })
+  assertEqual(one.drawers.secondary.open, true, 'R2-2: drawer stays open while a visible tab remains')
+  const two = reduce(one, { t: 'setHidden', key: CORTEX, hidden: true })
+  assertEqual(two.drawers.secondary.open, false, 'R2-2: hiding the last visible tab closes the second drawer')
+  const back = reduce(two, { t: 'setHidden', key: CORTEX, hidden: false })
+  assertEqual(back.drawers.secondary.open, false, 'R2-2: unhiding does not reopen the drawer')
+  const closed = modelWith({ primary: [PROFILE], secondary: [WEAVER], secondaryOpen: false })
+  assertEqual(reduce(closed, { t: 'setHidden', key: WEAVER, hidden: true }).drawers.secondary.open, false, 'R2-2: a closed drawer stays closed')
+  const org = reduce(modelWith({ primary: [PROFILE], secondary: [WEAVER], activeSecondary: WEAVER, secondaryOpen: true }), {
+    t: 'setOrganization',
+    organization: { version: 1, primary: [{ type: 'tab', key: PROFILE }, { type: 'tab', key: WEAVER }], secondary: [] },
+  } as Intent)
+  assertEqual(org.secondary.length, 0, 'R2-2: organization moved the tab out')
+  assertEqual(org.drawers.secondary.open, false, 'R2-2: organization rewrite that empties the drawer closes it')
+  // A host sync is not covered (restores pass through an empty secondary).
+  const sync = reduce(modelWith({ primary: [PROFILE], secondary: [], secondaryOpen: true }), { t: 'setDrawer', side: 'secondary', open: true })
+  assertEqual(sync.drawers.secondary.open, true, 'R2-2: non-user intents leave the open state alone')
+}
+test_lastSecondaryHideClosesDrawer()
 testNoOpIdentity()
 
 // ═══════════════════════════════════════════════════════════════════
