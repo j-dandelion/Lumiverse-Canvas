@@ -7,17 +7,15 @@ Convenient tweaks and shortcuts to enhance your Lumiverse UI! More at your finge
 
 (If you have custom CSS it might need some adjusting. See `docs/custom-css.md`) 
 
-## Features included so far
-- **Drag to resize panels**: Drag sidebar/drawer panel edges to resize them
-- **Center the chat in the visible area**: Prevent panels from covering chat
+## Features
+
 - **Second drawer**: Add a second sidebar drawer, move tabs between drawers freely (right click tab -> click move, or enable drag and drop in Canvas settings)
 - **Tabs along screen edge**: Move tab buttons to the other side of the drawer panel
-- **Taskbar mode**: *pin* the tab buttons along the screen edge - only the panel opens and closes (slide on Sides, a rail bloom on Top/Bottom). This means you can open a specific tab at any time without opening the drawer first
-- **Drag and drop tabs**: Drag and drop tabs to rearrange them without having to open the "Configure Tabs" menu
-- **Drawers on top/bottom**: Pin the tab strips to the top or bottom screen edge, with a draggable split between the two drawers
+- **Taskbar mode**: *pin* the tab buttons along the screen edge - only the panel slides in and out. This means you can open a specific tab at any time without opening the drawer first. You can also close the panel by clicking the active tab.
+- **Drag and drop drawer tabs**: Drag and drop tabs to rearrange them without having to open "Configure Tabs" menu (requires taskbar mode)
 - **"Configure Tabs" menu expansion**: Allows customizing tab layout for both single-drawer and dual-drawer mode, all in one place
 - **Hide drawer open/close buttons** setting: They're a bit redundant in taskbar mode, so you have the option to hide them
-- **Slash commands**: `/select-all`, `/select 10-40`, `/newchat`, `/persona`, more coming soon. Suggestion and autocomplete system. Focused on performance
+- **Smooth chat centering**: Centers the chat in the visible area with a smooth animation.
 
 ## Lumiverse branch compatibility
 
@@ -26,14 +24,15 @@ Convenient tweaks and shortcuts to enhance your Lumiverse UI! More at your finge
 
 Choose the matching Canvas branch when installing or switching Canvas in Lumiverse's Spindle panel. If installation is left on **Default**, Spindle uses the Canvas repository's default branch (`main`). Lumiverse staging users should select Canvas `staging` explicitly. See the [compatibility guide](docs/compatibility.md) for agent workflow and testing rules.
 
-## Coming soon™
-- Change size of tabs easily
-- Advanced theme options, like controls for custom sizing/layout of chat message elements and a bunch of other CSS variables
-- Tweaks for mobile UI (help me think of some!)
-
 ## Screenshots
-<img width="1919" height="929" alt="Screenshot From 2026-06-01 03-06-37" src="https://github.com/user-attachments/assets/69822f12-3c55-453e-8538-2bf502477202" />
-<img width="1919" height="929" alt="Screenshot From 2026-06-01 03-07-18" src="https://github.com/user-attachments/assets/78fd76a9-6b8f-4a8e-bff5-dd2886656b5f" />
+(Check out the layout of the tabs / drawers / taskbars)
+
+<img height="258" alt="1-start" src="https://github.com/user-attachments/assets/6afc1fe3-3ae1-48fb-95c3-a37ca0fb3b3c" /> <img height="258" alt="2-bottom-task-bar" src="https://github.com/user-attachments/assets/84b9c939-64d8-4092-a391-749c7263c9ad" />
+<img height="302" alt="3-top-task-bar" src="https://github.com/user-attachments/assets/cfc0e930-6195-43ef-8bd5-6f446edbf21b" /> <img height="302" alt="4-sides-task-bar" src="https://github.com/user-attachments/assets/e66649a0-dab8-4c59-9fec-d16cd3071eea" />
+
+
+
+
 
 ## License
 
