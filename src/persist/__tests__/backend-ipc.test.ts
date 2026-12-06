@@ -193,6 +193,30 @@ async function main(): Promise<void> {
   assertEqual(lastSent('SAVE_LAYOUT_RESULT')?.result?.status, 'ok', 'B5e queue recovers after a failed save')
   assertEqual(lastSent('SAVE_LAYOUT_RESULT')?.saveId, 14, 'B5f recovery ack correlates saveId')
 
+  // R2-5: two pages of one account. A layout save based on a revision that
+  // another page has since replaced is refused; settings saves merge keys.
+  await dispatch({ type: 'LOAD_LAYOUT' })
+  const rev0 = lastSent('LAYOUT_DATA')?.rev
+  assert(typeof rev0 === 'string' && rev0.length > 0, 'R2-5a LAYOUT_DATA carries a revision')
+  await dispatch({ type: 'SAVE_LAYOUT', layout: { version: 2, drawerSide: 'left', a: 1 }, saveId: 20, sessionId: 'A', baseRev: rev0 })
+  assertEqual(lastSent('SAVE_LAYOUT_RESULT')?.result?.status, 'ok', 'R2-5b first page saves')
+  // Page A pipelines a second save before its first ack arrived.
+  await dispatch({ type: 'SAVE_LAYOUT', layout: { version: 2, drawerSide: 'left', a: 2 }, saveId: 21, sessionId: 'A', baseRev: rev0 })
+  assertEqual(lastSent('SAVE_LAYOUT_RESULT')?.result?.status, 'ok', 'R2-5c a page may follow its own newer write')
+  const before = mem.get('layout.json')
+  await dispatch({ type: 'SAVE_LAYOUT', layout: { version: 2, drawerSide: 'right', b: 1 }, saveId: 22, sessionId: 'B', baseRev: rev0 })
+  assertEqual(lastSent('SAVE_LAYOUT_RESULT')?.result?.status, 'conflict', 'R2-5d stale page is refused')
+  assertEqual(mem.get('layout.json'), before, 'R2-5e refused save leaves the file alone')
+  // Saving the bytes already on disk is never a conflict.
+  await dispatch({ type: 'SAVE_LAYOUT', layout: { version: 2, drawerSide: 'left', a: 2 }, saveId: 23, sessionId: 'B', baseRev: rev0 })
+  assertEqual(lastSent('SAVE_LAYOUT_RESULT')?.result?.status, 'ok', 'R2-5f identical save is ok')
+
+  await dispatch({ type: 'SAVE_SETTINGS', settings: { version: 2, settings: { drawerLocation: 'top', debugMode: false } }, saveId: 24 })
+  await dispatch({ type: 'SAVE_SETTINGS', settings: { version: 2, settings: { drawerLocation: 'sides', debugMode: true } }, changedKeys: ['debugMode'], saveId: 25 })
+  const merged = JSON.parse(mem.get('settings.json')!).settings
+  assertEqual(merged.drawerLocation, 'top', 'R2-5g unchanged key keeps the other page\'s value')
+  assertEqual(merged.debugMode, true, 'R2-5h changed key is written')
+
   console.log(`persist/backend-ipc: ${passed} passed, ${failed} failed`)
   if (failed > 0) {
     process.exitCode = 1

@@ -319,6 +319,48 @@ async function saveSettings(store: ConfigStore, state: { version?: number; setti
   }
 }
 
+// R2-5: two open pages of one account used to overwrite each other's layout,
+// because every save replaces the whole file. Each layout write now carries
+// the revision its page loaded (a hash of the file text). A save whose base
+// revision is no longer on disk is refused unless this same page made the
+// newer write. A page booting can write a passing state and then the same
+// bytes back, so other pages are not told about each write; they learn
+// about a real change when their own next save is refused.
+function hashText(text: string): string {
+  let h = 0x811c9dc5
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i)
+    h = Math.imul(h, 0x01000193)
+  }
+  return `${(h >>> 0).toString(16)}-${text.length}`
+}
+
+async function currentLayoutRev(store: ConfigStore): Promise<string> {
+  const raw = await readJsonFile(store, LAYOUT_KEY)
+  return raw ? hashText(raw.data as string) : ''
+}
+
+const lastLayoutWriter = new Map<string, { rev: string; sessionId: string }>()
+
+// R2-5: settings saves name the keys the page changed, and only those keys
+// replace what is on disk. A page that toggles one setting no longer resets
+// a setting another page changed.
+async function mergeSettingsKeys(store: ConfigStore, incoming: any, changedKeys: string[]): Promise<any> {
+  const raw = await readJsonFile(store, SETTINGS_KEY)
+  if (!raw) return incoming
+  let disk: any
+  try { disk = JSON.parse(raw.data as string) } catch { return incoming }
+  if (!disk || typeof disk !== 'object' || !disk.settings || typeof disk.settings !== 'object') return incoming
+  const src = incoming && typeof incoming.settings === 'object' && incoming.settings ? incoming.settings : {}
+  const merged: Record<string, unknown> = { ...disk.settings }
+  for (const key of changedKeys) {
+    if (typeof key !== 'string') continue
+    if (Object.prototype.hasOwnProperty.call(src, key)) merged[key] = src[key]
+    else delete merged[key]
+  }
+  return { ...disk, ...incoming, settings: merged }
+}
+
 spindle.onFrontendMessage(async (payload: any, rawUserId?: unknown) => {
   // Every reply goes only to the account that asked. Without a userId the
   // host broadcasts to all accounts, which leaked one account's config into
@@ -342,11 +384,38 @@ spindle.onFrontendMessage(async (payload: any, rawUserId?: unknown) => {
     pblog('ipc SAVE_LAYOUT')
     const saveId = typeof payload.saveId === 'number' ? payload.saveId : 0
     await ensureSeeded(userId, store)
+    const baseRev = typeof payload.baseRev === 'string' ? payload.baseRev : null
+    const sessionId = typeof payload.sessionId === 'string' ? payload.sessionId : ''
     const queued = queueFor(userId)
-      .then(() => saveLayout(store, payload.layout))
-      .then(() => {
+      .then(async () => {
+        const json = payload.layout && typeof payload.layout === 'object'
+          ? JSON.stringify(payload.layout, null, 2)
+          : ''
+        const nextRev = json ? hashText(json) : ''
+        const cur = await currentLayoutRev(store)
+        // Same bytes as on disk: nothing to write, and no other page needs
+        // to hear about it (every page re-saves its layout at boot).
+        if (nextRev && cur === nextRev) {
+          if (saveId > 0) {
+            reply({ type: 'SAVE_LAYOUT_RESULT', saveId, sessionId, result: { status: 'ok', rev: cur } })
+          }
+          return
+        }
+        if (baseRev !== null) {
+          const last = lastLayoutWriter.get(userId)
+          const ownNewerWrite = !!last && !!sessionId && last.sessionId === sessionId && last.rev === cur
+          if (cur !== baseRev && !ownNewerWrite) {
+            pblog('ipc SAVE_LAYOUT conflict', `base=${baseRev}`, `disk=${cur}`)
+            if (saveId > 0) {
+              reply({ type: 'SAVE_LAYOUT_RESULT', saveId, sessionId, result: { status: 'conflict', rev: cur } })
+            }
+            return
+          }
+        }
+        await saveLayout(store, payload.layout)
+        lastLayoutWriter.set(userId, { rev: nextRev, sessionId })
         if (saveId > 0) {
-          reply({ type: 'SAVE_LAYOUT_RESULT', saveId, result: { status: 'ok' } })
+          reply({ type: 'SAVE_LAYOUT_RESULT', saveId, sessionId, result: { status: 'ok', rev: nextRev } })
         }
       })
       .catch((err: unknown) => {
@@ -365,7 +434,11 @@ spindle.onFrontendMessage(async (payload: any, rawUserId?: unknown) => {
     const saveId = typeof payload.saveId === 'number' ? payload.saveId : 0
     await ensureSeeded(userId, store)
     const queued = queueFor(userId)
-      .then(() => saveSettings(store, payload.settings))
+      .then(async () => {
+        const changedKeys = Array.isArray(payload.changedKeys) ? payload.changedKeys : null
+        const next = changedKeys ? await mergeSettingsKeys(store, payload.settings, changedKeys) : payload.settings
+        await saveSettings(store, next)
+      })
       .then(() => {
         if (saveId > 0) {
           reply({ type: 'SAVE_SETTINGS_RESULT', saveId, result: { status: 'ok' } })
@@ -388,8 +461,10 @@ spindle.onFrontendMessage(async (payload: any, rawUserId?: unknown) => {
     await queueFor(userId)
     const result = await loadLayout(store)
     const status = result.status
+    let rev: string | null = null
+    try { rev = await currentLayoutRev(store) } catch { rev = null }
     pblog('ipc LAYOUT_DATA', status)
-    reply({ type: 'LAYOUT_DATA', result })
+    reply({ type: 'LAYOUT_DATA', result, rev })
   } else if (payload.type === 'GET_HOST_VERSION') {
     // Lumiverse's branch and version, for the wrong-branch warning.
     let info: unknown = null

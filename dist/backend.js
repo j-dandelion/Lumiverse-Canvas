@@ -331,6 +331,43 @@ async function saveSettings(store, state) {
     throw err instanceof Error ? err : new Error(msg);
   }
 }
+function hashText(text) {
+  let h = 2166136261;
+  for (let i = 0;i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return `${(h >>> 0).toString(16)}-${text.length}`;
+}
+async function currentLayoutRev(store) {
+  const raw = await readJsonFile(store, LAYOUT_KEY);
+  return raw ? hashText(raw.data) : "";
+}
+var lastLayoutWriter = new Map;
+async function mergeSettingsKeys(store, incoming, changedKeys) {
+  const raw = await readJsonFile(store, SETTINGS_KEY);
+  if (!raw)
+    return incoming;
+  let disk;
+  try {
+    disk = JSON.parse(raw.data);
+  } catch {
+    return incoming;
+  }
+  if (!disk || typeof disk !== "object" || !disk.settings || typeof disk.settings !== "object")
+    return incoming;
+  const src = incoming && typeof incoming.settings === "object" && incoming.settings ? incoming.settings : {};
+  const merged = { ...disk.settings };
+  for (const key of changedKeys) {
+    if (typeof key !== "string")
+      continue;
+    if (Object.prototype.hasOwnProperty.call(src, key))
+      merged[key] = src[key];
+    else
+      delete merged[key];
+  }
+  return { ...disk, ...incoming, settings: merged };
+}
 spindle.onFrontendMessage(async (payload, rawUserId) => {
   const userId = typeof rawUserId === "string" ? rawUserId : "";
   const store = storeFor(userId);
@@ -353,9 +390,33 @@ spindle.onFrontendMessage(async (payload, rawUserId) => {
     pblog("ipc SAVE_LAYOUT");
     const saveId = typeof payload.saveId === "number" ? payload.saveId : 0;
     await ensureSeeded(userId, store);
-    const queued = queueFor(userId).then(() => saveLayout(store, payload.layout)).then(() => {
+    const baseRev = typeof payload.baseRev === "string" ? payload.baseRev : null;
+    const sessionId = typeof payload.sessionId === "string" ? payload.sessionId : "";
+    const queued = queueFor(userId).then(async () => {
+      const json = payload.layout && typeof payload.layout === "object" ? JSON.stringify(payload.layout, null, 2) : "";
+      const nextRev = json ? hashText(json) : "";
+      const cur = await currentLayoutRev(store);
+      if (nextRev && cur === nextRev) {
+        if (saveId > 0) {
+          reply({ type: "SAVE_LAYOUT_RESULT", saveId, sessionId, result: { status: "ok", rev: cur } });
+        }
+        return;
+      }
+      if (baseRev !== null) {
+        const last = lastLayoutWriter.get(userId);
+        const ownNewerWrite = !!last && !!sessionId && last.sessionId === sessionId && last.rev === cur;
+        if (cur !== baseRev && !ownNewerWrite) {
+          pblog("ipc SAVE_LAYOUT conflict", `base=${baseRev}`, `disk=${cur}`);
+          if (saveId > 0) {
+            reply({ type: "SAVE_LAYOUT_RESULT", saveId, sessionId, result: { status: "conflict", rev: cur } });
+          }
+          return;
+        }
+      }
+      await saveLayout(store, payload.layout);
+      lastLayoutWriter.set(userId, { rev: nextRev, sessionId });
       if (saveId > 0) {
-        reply({ type: "SAVE_LAYOUT_RESULT", saveId, result: { status: "ok" } });
+        reply({ type: "SAVE_LAYOUT_RESULT", saveId, sessionId, result: { status: "ok", rev: nextRev } });
       }
     }).catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
@@ -372,7 +433,11 @@ spindle.onFrontendMessage(async (payload, rawUserId) => {
     pblog("ipc SAVE_SETTINGS");
     const saveId = typeof payload.saveId === "number" ? payload.saveId : 0;
     await ensureSeeded(userId, store);
-    const queued = queueFor(userId).then(() => saveSettings(store, payload.settings)).then(() => {
+    const queued = queueFor(userId).then(async () => {
+      const changedKeys = Array.isArray(payload.changedKeys) ? payload.changedKeys : null;
+      const next = changedKeys ? await mergeSettingsKeys(store, payload.settings, changedKeys) : payload.settings;
+      await saveSettings(store, next);
+    }).then(() => {
       if (saveId > 0) {
         reply({ type: "SAVE_SETTINGS_RESULT", saveId, result: { status: "ok" } });
       }
@@ -393,8 +458,14 @@ spindle.onFrontendMessage(async (payload, rawUserId) => {
     await queueFor(userId);
     const result = await loadLayout(store);
     const status = result.status;
+    let rev = null;
+    try {
+      rev = await currentLayoutRev(store);
+    } catch {
+      rev = null;
+    }
     pblog("ipc LAYOUT_DATA", status);
-    reply({ type: "LAYOUT_DATA", result });
+    reply({ type: "LAYOUT_DATA", result, rev });
   } else if (payload.type === "GET_HOST_VERSION") {
     let info = null;
     try {

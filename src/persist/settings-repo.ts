@@ -12,6 +12,9 @@ let _armed = false
 // Start each page at a random offset so two tabs of the same account cannot
 // mistake each other's SAVE_*_RESULT acks for their own (both used to start at 1).
 let _saveCounter = Math.floor(Math.random() * 1_000_000_000)
+// R2-5: the settings this page last loaded or saved. Saves send only the keys
+// that differ from it, so another page's changes to other keys survive.
+let _baseline: Record<string, unknown> | null = null
 const _pendingSaves = new Map<number, { resolve: (r: LoadResult<void>) => void; reject: (err: unknown) => void; timer: ReturnType<typeof setTimeout> }>()
 
 export function setSettingsRepoBackendCtx(ctx: BackendCtx | null): void { _ctx = ctx }
@@ -36,7 +39,20 @@ export function disarmSettingsRepo(): void {
   }
 }
 
+/** Keys whose values differ from the baseline, or null to send everything. */
+export function changedSettingKeys(baseline: Record<string, unknown> | null, settings: unknown): string[] | null {
+  if (!baseline || !settings || typeof settings !== 'object') return null
+  const next = settings as Record<string, unknown>
+  const keys = new Set([...Object.keys(baseline), ...Object.keys(next)])
+  const changed: string[] = []
+  for (const key of keys) {
+    if (JSON.stringify(baseline[key]) !== JSON.stringify(next[key])) changed.push(key)
+  }
+  return changed
+}
+
 export function __resetSettingsRepoForTest(): void {
+  _baseline = null
   _armed = false
   _ctx = null
   for (const [id, { resolve, timer }] of _pendingSaves) {
@@ -73,6 +89,8 @@ export function loadSettingsFromDisk(): Promise<LoadResult<any>> {
         if (result && typeof result === 'object' &&
             (result.status === 'ok' || result.status === 'empty' || result.status === 'error')) {
           bootStep(`settings-load-resolved`, `attempt ${attempts} after ${Date.now() - startedAt}ms (${result.status})`)
+          const loaded = result.status === 'ok' ? (result as any).data?.settings : null
+          _baseline = loaded && typeof loaded === 'object' ? { ...loaded } : null
           resolve(result as LoadResult<any>)
         } else {
           resolve({ status: 'error', reason: 'malformed response' })
@@ -108,6 +126,9 @@ export function saveSettingsToDisk(settings: unknown): Promise<LoadResult<void>>
   const ctx = _ctx
   if (!ctx) return Promise.resolve({ status: 'error', reason: 'no backend' })
   if (!_armed) return Promise.resolve({ status: 'error', reason: 'not armed' })
+  const changedKeys = changedSettingKeys(_baseline, settings)
+  if (changedKeys && changedKeys.length === 0) return Promise.resolve({ status: 'ok', data: undefined })
+  const sent = settings && typeof settings === 'object' ? { ...(settings as Record<string, unknown>) } : null
   const id = ++_saveCounter
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -116,8 +137,18 @@ export function saveSettingsToDisk(settings: unknown): Promise<LoadResult<void>>
         resolve({ status: 'error', reason: 'save timed out' })
       }
     }, 5000)
-    _pendingSaves.set(id, { resolve, reject, timer })
-    ctx.sendToBackend({ type: 'SAVE_SETTINGS', settings: { version: 2, settings }, saveId: id })
+    _pendingSaves.set(id, {
+      resolve: (r) => {
+        if (r.status === 'ok' && sent) _baseline = sent
+        resolve(r)
+      },
+      reject,
+      timer,
+    })
+    ctx.sendToBackend({
+      type: 'SAVE_SETTINGS', settings: { version: 2, settings }, saveId: id,
+      ...(changedKeys ? { changedKeys } : {}),
+    })
   })
 }
 

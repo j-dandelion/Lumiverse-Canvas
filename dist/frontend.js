@@ -2910,10 +2910,10 @@ function applyWrapperStripEdge(wrapper, edge) {
   if (wrapper.style.bottom !== bottom)
     wrapper.style.bottom = bottom;
 }
-function syncSpacerForLocation(spacer, location) {
+function syncSpacerForLocation(spacer, location2) {
   if (!spacer)
     return;
-  if (location === "sides") {
+  if (location2 === "sides") {
     if (spacer.style.width !== "56px")
       spacer.style.width = "56px";
     if (spacer.style.height !== "auto")
@@ -9312,17 +9312,17 @@ function getHostMoveTabTo(force = false) {
   _moveTabToCacheTs = now;
   return null;
 }
-function requestHostTabLocation(tabId, location) {
+function requestHostTabLocation(tabId, location2) {
   const ui = getHostBridge()?.ui;
   if (ui?.requestTabLocation) {
     try {
-      ui.requestTabLocation(tabId, location);
+      ui.requestTabLocation(tabId, location2);
     } catch (err) {
       dwarn(`[tabmove] requestTabLocation threw for "${tabId}":`, err);
     }
     const after = readLocation(tabId);
-    if (locationMatches(after, location)) {
-      dlog(`[tabmove] requestHostTabLocation ok via=bridge tab=${tabId} loc=${JSON.stringify(location)}`);
+    if (locationMatches(after, location2)) {
+      dlog(`[tabmove] requestHostTabLocation ok via=bridge tab=${tabId} loc=${JSON.stringify(location2)}`);
       return { ok: true, via: "bridge" };
     }
     dlog(`[tabmove] requestTabLocation did not stick for "${tabId}" ` + `(got ${JSON.stringify(after)}; often non-CORE allowlist silent no-op). Trying store.moveTabTo.`);
@@ -9333,14 +9333,14 @@ function requestHostTabLocation(tabId, location) {
     return { ok: false, via: "none" };
   }
   try {
-    moveTabTo(tabId, location);
+    moveTabTo(tabId, location2);
   } catch (err) {
     dwarn(`[tabmove] store.moveTabTo threw for "${tabId}":`, err);
     return { ok: false, via: "none" };
   }
   const afterStore = readLocation(tabId);
-  if (locationMatches(afterStore, location)) {
-    dlog(`[tabmove] requestHostTabLocation ok via=store tab=${tabId} loc=${JSON.stringify(location)}`);
+  if (locationMatches(afterStore, location2)) {
+    dlog(`[tabmove] requestHostTabLocation ok via=store tab=${tabId} loc=${JSON.stringify(location2)}`);
     return { ok: true, via: "store" };
   }
   dwarn(`[tabmove] store.moveTabTo for "${tabId}" did not stick (loc=${JSON.stringify(afterStore)}).`);
@@ -11107,6 +11107,72 @@ var init_unhide_vanilla = __esm(() => {
   init_hidden_tabs();
 });
 
+// src/persist/session-sync.ts
+function getLayoutRev() {
+  return _layoutRev;
+}
+function setLayoutRev(rev) {
+  if (typeof rev === "string")
+    _layoutRev = rev;
+}
+function isSessionStale() {
+  return _stale;
+}
+function markSessionStale(reason) {
+  if (_stale)
+    return;
+  _stale = true;
+  console.warn(`[canvas] layout changed in another window (${reason}); this page stops saving the layout until it reloads`);
+  showStaleNotice();
+}
+function showStaleNotice() {
+  if (typeof document === "undefined" || !document.body || _notice)
+    return;
+  const box = document.createElement("div");
+  box.className = "canvas-session-stale-notice";
+  box.setAttribute("role", "alert");
+  box.style.cssText = [
+    "position:fixed",
+    "left:50%",
+    "bottom:16px",
+    "transform:translateX(-50%)",
+    "z-index:2147483000",
+    "display:flex",
+    "gap:12px",
+    "align-items:center",
+    "max-width:calc(100vw - 32px)",
+    "padding:10px 14px",
+    "border-radius:10px",
+    "background:rgba(20,20,24,0.95)",
+    "color:#fff",
+    "font:13px/1.4 system-ui,sans-serif",
+    "box-shadow:0 6px 24px rgba(0,0,0,0.35)"
+  ].join(";");
+  const text = document.createElement("span");
+  text.textContent = "Canvas layout changed in another window. Reload to see it; changes made here are not saved until you do.";
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.textContent = "Reload";
+  btn.style.cssText = "flex:none;padding:4px 12px;border-radius:6px;border:0;background:#fff;color:#111;font:inherit;cursor:pointer";
+  btn.addEventListener("click", () => {
+    location.reload();
+  });
+  box.append(text, btn);
+  document.body.appendChild(box);
+  _notice = box;
+}
+function bindSessionSync() {
+  return () => {
+    _notice?.remove();
+    _notice = null;
+  };
+}
+var SESSION_ID, _layoutRev = null, _stale = false, _notice = null;
+var init_session_sync = __esm(() => {
+  init_new_id();
+  SESSION_ID = uuidV4FromRandomValues();
+});
+
 // src/persist/layout-repo.ts
 function getBootLoadWindowMs() {
   return _windowMs;
@@ -11154,6 +11220,7 @@ function loadLayoutFromDisk() {
         const result = payload && typeof payload === "object" && "result" in payload ? payload.result : null;
         if (result && typeof result === "object" && (result.status === "ok" || result.status === "empty" || result.status === "error")) {
           bootStep(`layout-load-resolved`, `attempt ${attempts} after ${Date.now() - startedAt}ms (${result.status})`);
+          setLayoutRev(payload.rev);
           resolve(result);
         } else {
           resolve({ status: "error", reason: "malformed response" });
@@ -11192,6 +11259,8 @@ function saveLayoutToDisk(layout) {
     return Promise.resolve({ status: "error", reason: "no backend" });
   if (!_armed)
     return Promise.resolve({ status: "error", reason: "not armed" });
+  if (isSessionStale())
+    return Promise.resolve({ status: "error", reason: "stale session" });
   const id = ++_saveCounter;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -11201,7 +11270,14 @@ function saveLayoutToDisk(layout) {
       }
     }, 5000);
     _pendingSaves.set(id, { resolve, reject, timer });
-    ctx.sendToBackend({ type: "SAVE_LAYOUT", layout, saveId: id });
+    const baseRev = getLayoutRev();
+    ctx.sendToBackend({
+      type: "SAVE_LAYOUT",
+      layout,
+      saveId: id,
+      sessionId: SESSION_ID,
+      ...baseRev !== null ? { baseRev } : {}
+    });
   });
 }
 function __resolveLayoutSave(saveId, result) {
@@ -11221,14 +11297,24 @@ function bindLayoutSaveResultBridge() {
       return;
     const saveId = typeof payload.saveId === "number" ? payload.saveId : 0;
     const result = payload.result;
+    if (!_pendingSaves.has(saveId))
+      return;
+    if (result && typeof result === "object" && result.status === "conflict") {
+      markSessionStale("save refused");
+      __resolveLayoutSave(saveId, { status: "error", reason: "conflict" });
+      return;
+    }
     if (result && typeof result === "object" && (result.status === "ok" || result.status === "error")) {
-      __resolveLayoutSave(saveId, result);
+      if (result.status === "ok")
+        setLayoutRev(result.rev);
+      __resolveLayoutSave(saveId, result.status === "ok" ? { status: "ok", data: undefined } : result);
     }
   });
 }
 var BOOT_LOAD_WINDOW_MS = 15000, BOOT_LOAD_INTERVAL_MS = 1000, _windowMs, _intervalMs, _ctx = null, _armed = false, _saveCounter, _pendingSaves;
 var init_layout_repo = __esm(() => {
   init_boot_diag();
+  init_session_sync();
   _windowMs = BOOT_LOAD_WINDOW_MS;
   _intervalMs = BOOT_LOAD_INTERVAL_MS;
   _saveCounter = Math.floor(Math.random() * 1e9);
@@ -15320,9 +15406,9 @@ function ConfigureTabsModalInner(props) {
       try {
         const dragId = _organizationDragId;
         if (_dragOverlay && dragId) {
-          const location = _draftRef?.organization ? organizationLocation(_draftRef.organization, dragId) : null;
-          if (location?.parent) {
-            const folder = Array.from(document.querySelectorAll("[data-organization-id]")).find((el) => el.getAttribute("data-organization-id") === location.parent);
+          const location2 = _draftRef?.organization ? organizationLocation(_draftRef.organization, dragId) : null;
+          if (location2?.parent) {
+            const folder = Array.from(document.querySelectorAll("[data-organization-id]")).find((el) => el.getAttribute("data-organization-id") === location2.parent);
             const disclosure = folder?.querySelector('.canvas-organization-disclosure[aria-expanded="false"]');
             if (disclosure) {
               const previousRects = snapshotOrganizationFLIPRects();
@@ -16667,10 +16753,10 @@ function installOrganizationDrag() {
     const id = sourceId(source);
     if (!model || !id)
       return;
-    const location = findItemLocation(id, organizationFor(model));
-    if (!location || location.side !== surface.side)
+    const location2 = findItemLocation(id, organizationFor(model));
+    if (!location2 || location2.side !== surface.side)
       return;
-    const session = makeSession(source, id, location.item, surface.side, event);
+    const session = makeSession(source, id, location2.item, surface.side, event);
     activeDrag = session;
     if (!session.touchReady) {
       session.armTimer = setTimeout(() => {
@@ -24015,6 +24101,18 @@ function disarmSettingsRepo() {
     reject(new Error("settings repo disarmed"));
   }
 }
+function changedSettingKeys(baseline, settings) {
+  if (!baseline || !settings || typeof settings !== "object")
+    return null;
+  const next = settings;
+  const keys = new Set([...Object.keys(baseline), ...Object.keys(next)]);
+  const changed = [];
+  for (const key of keys) {
+    if (JSON.stringify(baseline[key]) !== JSON.stringify(next[key]))
+      changed.push(key);
+  }
+  return changed;
+}
 function loadSettingsFromDisk() {
   const ctx = _ctx2;
   if (!ctx)
@@ -24038,6 +24136,8 @@ function loadSettingsFromDisk() {
         const result = payload && typeof payload === "object" && "result" in payload ? payload.result : null;
         if (result && typeof result === "object" && (result.status === "ok" || result.status === "empty" || result.status === "error")) {
           bootStep(`settings-load-resolved`, `attempt ${attempts} after ${Date.now() - startedAt}ms (${result.status})`);
+          const loaded = result.status === "ok" ? result.data?.settings : null;
+          _baseline = loaded && typeof loaded === "object" ? { ...loaded } : null;
           resolve(result);
         } else {
           resolve({ status: "error", reason: "malformed response" });
@@ -24076,6 +24176,10 @@ function saveSettingsToDisk(settings) {
     return Promise.resolve({ status: "error", reason: "no backend" });
   if (!_armed2)
     return Promise.resolve({ status: "error", reason: "not armed" });
+  const changedKeys = changedSettingKeys(_baseline, settings);
+  if (changedKeys && changedKeys.length === 0)
+    return Promise.resolve({ status: "ok", data: undefined });
+  const sent = settings && typeof settings === "object" ? { ...settings } : null;
   const id = ++_saveCounter2;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -24084,8 +24188,21 @@ function saveSettingsToDisk(settings) {
         resolve({ status: "error", reason: "save timed out" });
       }
     }, 5000);
-    _pendingSaves2.set(id, { resolve, reject, timer });
-    ctx.sendToBackend({ type: "SAVE_SETTINGS", settings: { version: 2, settings }, saveId: id });
+    _pendingSaves2.set(id, {
+      resolve: (r) => {
+        if (r.status === "ok" && sent)
+          _baseline = sent;
+        resolve(r);
+      },
+      reject,
+      timer
+    });
+    ctx.sendToBackend({
+      type: "SAVE_SETTINGS",
+      settings: { version: 2, settings },
+      saveId: id,
+      ...changedKeys ? { changedKeys } : {}
+    });
   });
 }
 function __resolveSettingsSave(saveId, result) {
@@ -24110,7 +24227,7 @@ function bindSettingsSaveResultBridge() {
     }
   });
 }
-var _ctx2 = null, _armed2 = false, _saveCounter2, _pendingSaves2;
+var _ctx2 = null, _armed2 = false, _saveCounter2, _baseline = null, _pendingSaves2;
 var init_settings_repo = __esm(() => {
   init_boot_diag();
   init_layout_repo();
@@ -29123,6 +29240,7 @@ function applyMainDrawer(layout) {
 // src/setup.ts
 init_layout_load();
 init_layout_repo();
+init_session_sync();
 init_settings_repo();
 init_tag_buttons();
 init_buttons();
@@ -30126,7 +30244,7 @@ function entryLocationFor(tab, assignments) {
 }
 function buildHostEntry(tab) {
   const assignments = getTabAssignments();
-  const location = entryLocationFor(tab, assignments);
+  const location2 = entryLocationFor(tab, assignments);
   const key = tab.key;
   const canvasHidden = new Set(getCanvasHiddenTabIds());
   const hostHidden = !isMainMirrorActive() ? getHostDrawerSettings()?.hiddenTabIds ? new Set(getHostDrawerSettings().hiddenTabIds) : new Set : new Set;
@@ -30137,7 +30255,7 @@ function buildHostEntry(tab) {
     key,
     liveId: tab.id,
     isBuiltin: !tab.extensionId,
-    location,
+    location: location2,
     isHidden,
     isActiveInPrimary: primaryActive === tab.id,
     isActiveInSecondary: secondaryActive === tab.id,
@@ -30146,7 +30264,7 @@ function buildHostEntry(tab) {
 }
 function buildEntryFromAssignment(tabKey) {
   const assignments = getTabAssignments();
-  const location = assignments.get(tabKey) === "secondary" ? "secondary" : "primary";
+  const location2 = assignments.get(tabKey) === "secondary" ? "secondary" : "primary";
   const liveId = resolveTabKey(tabKey);
   const canvasHidden = new Set(getCanvasHiddenTabIds());
   const isHidden = liveId !== null && canvasHidden.has(liveId);
@@ -30156,7 +30274,7 @@ function buildEntryFromAssignment(tabKey) {
     key: tabKey,
     liveId: "",
     isBuiltin: false,
-    location,
+    location: location2,
     isHidden,
     isActiveInPrimary: liveId !== null && primaryActive === liveId,
     isActiveInSecondary: liveId !== null && secondaryActive === liveId,
@@ -30561,9 +30679,11 @@ function setup(ctx) {
   setSettingsRepoBackendCtx(ctx);
   const unsubLayoutSaveResults = bindLayoutSaveResultBridge();
   const unsubSettingsSaveResults = bindSettingsSaveResultBridge();
+  const unsubSessionSync = bindSessionSync();
   registerCleanup(() => {
     unsubLayoutSaveResults();
     unsubSettingsSaveResults();
+    unsubSessionSync();
   });
   registerCleanup(startTrackCheck(ctx));
   setHostBridgeContext(ctx);

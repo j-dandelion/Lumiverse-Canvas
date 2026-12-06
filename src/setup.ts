@@ -39,6 +39,7 @@ import { startTrackCheck } from './compat/track-warning'
 import { applyMainDrawer } from './layout/main-restore'
 import { flushPendingSaves, cancelLayoutSave, cancelLoadSavedLayout } from './persist/layout-load'
 import { loadLayoutFromDisk, armLayoutRepo, setLayoutRepoBackendCtx, disarmLayoutRepo, bindLayoutSaveResultBridge } from './persist/layout-repo'
+import { bindSessionSync } from './persist/session-sync'
 import { loadSettingsFromDisk, armSettingsRepo, setSettingsRepoBackendCtx, disarmSettingsRepo, bindSettingsSaveResultBridge } from './persist/settings-repo'
 import {
   setHostBridgeContext,
@@ -116,7 +117,8 @@ export function setup(ctx: SpindleFrontendContext) {
   // its matching backend ack (or error). Tear down on cleanup.
   const unsubLayoutSaveResults = bindLayoutSaveResultBridge()
   const unsubSettingsSaveResults = bindSettingsSaveResultBridge()
-  registerCleanup(() => { unsubLayoutSaveResults(); unsubSettingsSaveResults() })
+  const unsubSessionSync = bindSessionSync()
+  registerCleanup(() => { unsubLayoutSaveResults(); unsubSettingsSaveResults(); unsubSessionSync() })
   // Warn when this Canvas build runs against the other Lumiverse branch.
   registerCleanup(startTrackCheck(ctx))
   // Host never assigns window.spindle — wire the setup context so
