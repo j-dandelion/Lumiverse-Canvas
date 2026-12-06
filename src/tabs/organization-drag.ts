@@ -10,6 +10,7 @@ import type { Side } from '../core/model'
 import { isDragAndDropDrawerTabsEnabled } from '../settings/state'
 import { getMainMirrorTabList } from '../sidebar/main-mirror-drawer'
 import { getSecondaryTabList } from '../sidebar/secondary'
+import { isMobileViewport } from '../sidebar/mobile-exclusion'
 import { appendSecondaryTabNode, getSecondaryStartDock } from './secondary-start-dock'
 import {
   axisCoordinate,
@@ -532,6 +533,9 @@ export function installOrganizationDrag(): () => void {
   injectDndStyles()
   const down = (event: PointerEvent) => {
     if (!getModel()?.organization || !isDragAndDropDrawerTabsEnabled() || event.button !== 0 || activeDrag) return
+    // M3: no tab dragging on a phone, as in tab-list-dnd. A touch hold there
+    // is a scroll or a long press, not the start of a drag.
+    if (isMobileViewport()) return
     const source = resolveSource(event.target)
     if (!source) return
     const surfaces = getSurfaces()

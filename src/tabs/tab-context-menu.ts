@@ -175,11 +175,13 @@ export function showAssignmentMenu(
   // Adjust if off-screen
   requestAnimationFrame(() => {
     const rect = _contextMenu!.getBoundingClientRect()
+    // M6: keep the menu's top-left on screen too when it is larger than the
+    // viewport (a phone in landscape), so its first items stay reachable.
     if (rect.right > window.innerWidth) {
-      _contextMenu!.style.left = `${window.innerWidth - rect.width - 8}px`
+      _contextMenu!.style.left = `${Math.max(8, window.innerWidth - rect.width - 8)}px`
     }
     if (rect.bottom > window.innerHeight) {
-      _contextMenu!.style.top = `${window.innerHeight - rect.height - 8}px`
+      _contextMenu!.style.top = `${Math.max(8, window.innerHeight - rect.height - 8)}px`
     }
   })
 }
@@ -192,6 +194,8 @@ function createAssignmentContextMenu(): HTMLElement {
     position: fixed;
     z-index: 11000;
     min-width: 180px;
+    max-height: calc(100vh - 16px);
+    overflow-y: auto;
     padding: 4px;
     background: var(--lumiverse-bg-deep);
     border: 1px solid var(--lumiverse-border);

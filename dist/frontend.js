@@ -16218,10 +16218,10 @@ function showAssignmentMenu(x, y, tabId, tabTitle, originatingTarget) {
   requestAnimationFrame(() => {
     const rect = _contextMenu.getBoundingClientRect();
     if (rect.right > window.innerWidth) {
-      _contextMenu.style.left = `${window.innerWidth - rect.width - 8}px`;
+      _contextMenu.style.left = `${Math.max(8, window.innerWidth - rect.width - 8)}px`;
     }
     if (rect.bottom > window.innerHeight) {
-      _contextMenu.style.top = `${window.innerHeight - rect.height - 8}px`;
+      _contextMenu.style.top = `${Math.max(8, window.innerHeight - rect.height - 8)}px`;
     }
   });
 }
@@ -16233,6 +16233,8 @@ function createAssignmentContextMenu() {
     position: fixed;
     z-index: 11000;
     min-width: 180px;
+    max-height: calc(100vh - 16px);
+    overflow-y: auto;
     padding: 4px;
     background: var(--lumiverse-bg-deep);
     border: 1px solid var(--lumiverse-border);
@@ -16836,6 +16838,8 @@ function installOrganizationDrag() {
   const down = (event) => {
     if (!getModel()?.organization || !isDragAndDropDrawerTabsEnabled() || event.button !== 0 || activeDrag)
       return;
+    if (isMobileViewport())
+      return;
     const source = resolveSource(event.target);
     if (!source)
       return;
@@ -16882,6 +16886,7 @@ var init_organization_drag = __esm(() => {
   init_state();
   init_main_mirror_drawer();
   init_secondary();
+  init_mobile_exclusion();
   init_tab_list_dnd();
   init_organization_actions();
   flipTokens = new WeakMap;
@@ -17340,6 +17345,8 @@ function wireLongPress(node) {
     if (event.pointerType !== "touch" && event.pointerType !== "pen")
       return;
     clear();
+    suppress = false;
+    press++;
     x = event.clientX;
     y = event.clientY;
     const generation = currentLifecycleGeneration();
@@ -17354,8 +17361,19 @@ function wireLongPress(node) {
     if (Math.hypot(event.clientX - x, event.clientY - y) > 6)
       clear();
   });
-  node.addEventListener("pointerup", clear);
-  node.addEventListener("pointercancel", clear);
+  let press = 0;
+  const release = () => {
+    clear();
+    if (suppress) {
+      const mine = press;
+      setTimeout(() => {
+        if (press === mine)
+          suppress = false;
+      }, 700);
+    }
+  };
+  node.addEventListener("pointerup", release);
+  node.addEventListener("pointercancel", release);
   node.addEventListener("click", (event) => {
     if (!suppress)
       return;

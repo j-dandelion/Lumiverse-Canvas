@@ -317,11 +317,15 @@ function wireLongPress(node: HTMLElement): void {
   const clear = () => { if (timer) clearTimeout(timer); timer = null }
   node.addEventListener('pointerdown', event => {
     if (event.pointerType !== 'touch' && event.pointerType !== 'pen') return
-    clear(); x = event.clientX; y = event.clientY
+    // M4: a long press whose release produced no click must not swallow
+    // the next real tap.
+    clear(); suppress = false; press++; x = event.clientX; y = event.clientY
     const generation = currentLifecycleGeneration()
     timer = setTimeout(() => { if (!node.isConnected || !isLifecycleCurrent(generation)) return; suppress = true; node.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: x, clientY: y })) }, 450)
   })
   node.addEventListener('pointermove', event => { if (Math.hypot(event.clientX - x, event.clientY - y) > 6) clear() })
-  node.addEventListener('pointerup', clear); node.addEventListener('pointercancel', clear)
+  let press = 0
+  const release = () => { clear(); if (suppress) { const mine = press; setTimeout(() => { if (press === mine) suppress = false }, 700) } }
+  node.addEventListener('pointerup', release); node.addEventListener('pointercancel', release)
   node.addEventListener('click', event => { if (!suppress) return; suppress = false; event.preventDefault(); event.stopImmediatePropagation() }, true)
 }
