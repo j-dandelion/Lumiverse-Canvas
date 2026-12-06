@@ -133,7 +133,7 @@ function frame(): Promise<void> {
 async function stripLayoutStable(capMs = 400): Promise<void> {
   if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return
   const snapshot = () => Array.from(document.querySelectorAll<HTMLElement>(
-    '.sidebar-ux-tab-list-pin-host, .sidebar-ux-main-tab-mirror-btn, .sidebar-ux-secondary-wrapper',
+    '.sidebar-ux-tab-list-pin-host, .sidebar-ux-main-tab-mirror-btn',
   )).map((el) => {
     const r = el.getBoundingClientRect()
     return `${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)},${Math.round(r.height)}`
