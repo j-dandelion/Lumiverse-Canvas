@@ -359,7 +359,7 @@ function getBackendCtx() {
 function setBackendCtx(ctx) {
   _backendCtx = ctx;
 }
-var _backendCtx = null, CANVAS_VERSION = "2.2.0";
+var _backendCtx = null, CANVAS_VERSION = "2.2.1";
 
 // src/debug/log.ts
 function setDebug(value) {
