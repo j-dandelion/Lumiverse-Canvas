@@ -870,6 +870,8 @@ function buildSettingsPanelDOM(): { root: HTMLElement; refresh: () => void } {
     ],
     getSettings().drawerLocation,
     (v) => setSettings({ drawerLocation: v }),
+    // On a phone, Top can show as a stand-in for a saved Sides.
+    { reselect: true },
   )
   drawerLocation.root.setAttribute('aria-label', 'Drawer layout')
   const drawerLocationRow = appendRow(drawers.group, buildSettingRow({
@@ -984,6 +986,8 @@ function buildSettingsPanelDOM(): { root: HTMLElement; refresh: () => void } {
     ],
     displayChromeSide(getSettings().optionsButtonLocation, safeMainSide()),
     (v) => setSettings({ optionsButtonLocation: v }),
+    // Unset shows as the main drawer's side; tapping it saves that choice.
+    { reselect: true },
   )
   optionsLocation.root.setAttribute('aria-label', 'Options button location')
   optionsLocation.setDisabled(!isSettingsHydrated())
@@ -1003,6 +1007,7 @@ function buildSettingsPanelDOM(): { root: HTMLElement; refresh: () => void } {
     ],
     displayChromeSide(getSettings().startButtonLocation, safeMainSide()),
     (v) => setSettings({ startButtonLocation: v }),
+    { reselect: true },
   )
   startLocation.root.setAttribute('aria-label', 'Start button location')
   const startLocationRow = appendRow(drawers.group, buildSettingRow({

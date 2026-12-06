@@ -377,6 +377,15 @@ export function buildSegmentedControl<T extends string>(
   options: readonly SegmentedOption<T>[],
   value: T,
   onChange: (next: T) => void,
+  opts: {
+    /**
+     * Report a click on the option that already shows as selected. For
+     * controls whose shown value can differ from the saved one (a phone
+     * stand-in, or an unset value shown as its default), so tapping the
+     * shown option saves it (R2-4, N2).
+     */
+    reselect?: boolean
+  } = {},
 ): SegmentedControlHandle<T> {
   const root = document.createElement('div')
   root.className = 'sidebar-ux-panel-segmented'
@@ -399,8 +408,11 @@ export function buildSegmentedControl<T extends string>(
     }
   }
 
-  const select = (next: T) => {
-    if (next === current) return
+  const select = (next: T, fromClick = false) => {
+    if (next === current) {
+      if (fromClick && opts.reselect) onChange(next)
+      return
+    }
     current = next
     render()
     onChange(next)
@@ -426,7 +438,7 @@ export function buildSegmentedControl<T extends string>(
     }
     btn.addEventListener('click', () => {
       if (btn.disabled) return
-      select(opt.value)
+      select(opt.value, true)
     })
     btn.addEventListener('keydown', (ev: KeyboardEvent) => {
       const forward = ev.key === 'ArrowRight' || ev.key === 'ArrowDown'

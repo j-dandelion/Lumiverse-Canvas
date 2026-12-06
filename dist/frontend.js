@@ -27825,7 +27825,7 @@ function buildSettingRow(args) {
     }
   };
 }
-function buildSegmentedControl(options, value, onChange) {
+function buildSegmentedControl(options, value, onChange, opts = {}) {
   const root = document.createElement("div");
   root.className = "sidebar-ux-panel-segmented";
   root.setAttribute("role", "radiogroup");
@@ -27844,9 +27844,12 @@ function buildSegmentedControl(options, value, onChange) {
       btn.tabIndex = active ? 0 : -1;
     }
   };
-  const select = (next) => {
-    if (next === current)
+  const select = (next, fromClick = false) => {
+    if (next === current) {
+      if (fromClick && opts.reselect)
+        onChange(next);
       return;
+    }
     current = next;
     render();
     onChange(next);
@@ -27869,7 +27872,7 @@ function buildSegmentedControl(options, value, onChange) {
     btn.addEventListener("click", () => {
       if (btn.disabled)
         return;
-      select(opt.value);
+      select(opt.value, true);
     });
     btn.addEventListener("keydown", (ev) => {
       const forward = ev.key === "ArrowRight" || ev.key === "ArrowDown";
@@ -28624,7 +28627,7 @@ function buildSettingsPanelDOM() {
     { value: "sides", label: "Sides" },
     { value: "top", label: "Top" },
     { value: "bottom", label: "Bottom" }
-  ], getSettings().drawerLocation, (v) => setSettings({ drawerLocation: v }));
+  ], getSettings().drawerLocation, (v) => setSettings({ drawerLocation: v }), { reselect: true });
   drawerLocation.root.setAttribute("aria-label", "Drawer layout");
   const drawerLocationRow = appendRow(drawers.group, buildSettingRow({
     label: "Drawer layout",
@@ -28700,7 +28703,7 @@ function buildSettingsPanelDOM() {
     { value: "left", label: "Left drawer", suffix: " drawer" },
     { value: "right", label: "Right drawer", suffix: " drawer" },
     { value: "both", label: "Both" }
-  ], displayChromeSide(getSettings().optionsButtonLocation, safeMainSide()), (v) => setSettings({ optionsButtonLocation: v }));
+  ], displayChromeSide(getSettings().optionsButtonLocation, safeMainSide()), (v) => setSettings({ optionsButtonLocation: v }), { reselect: true });
   optionsLocation.root.setAttribute("aria-label", "Options button location");
   optionsLocation.setDisabled(!isSettingsHydrated());
   const optionsLocationRow = appendRow(drawers.group, buildSettingRow({
@@ -28713,7 +28716,7 @@ function buildSettingsPanelDOM() {
     { value: "left", label: "Left drawer", suffix: " drawer" },
     { value: "right", label: "Right drawer", suffix: " drawer" },
     { value: "both", label: "Both" }
-  ], displayChromeSide(getSettings().startButtonLocation, safeMainSide()), (v) => setSettings({ startButtonLocation: v }));
+  ], displayChromeSide(getSettings().startButtonLocation, safeMainSide()), (v) => setSettings({ startButtonLocation: v }), { reselect: true });
   startLocation.root.setAttribute("aria-label", "Start button location");
   const startLocationRow = appendRow(drawers.group, buildSettingRow({
     label: "Start button location",

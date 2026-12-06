@@ -133,6 +133,26 @@ function assertEqual<T>(actual: T, expected: T, msg: string) {
   assertEqual(sidesBtn.disabled, true, 'refresh preserves per-option disable')
 }
 
+// R2-4 / N2: with `reselect`, a click on the already-selected option is
+// reported (it may differ from the saved value); without it, it is not.
+{
+  const calls: string[] = []
+  const plain = buildSegmentedControl(
+    [{ value: 'top' as const, label: 'Top' }, { value: 'bottom' as const, label: 'Bottom' }],
+    'top',
+    (v) => calls.push('plain:' + v),
+  )
+  const re = buildSegmentedControl(
+    [{ value: 'top' as const, label: 'Top' }, { value: 'bottom' as const, label: 'Bottom' }],
+    'top',
+    (v) => calls.push('re:' + v),
+    { reselect: true },
+  )
+  plain.root.children[0].click()
+  re.root.children[0].click()
+  assertEqual(calls.join(','), 're:top', 'reselect reports a click on the selected option')
+}
+
 console.log(`PASS: ${passed}`)
 console.log(`FAILED: ${failed}`)
 if (failed > 0) process.exit(1)
