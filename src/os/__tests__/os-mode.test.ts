@@ -272,6 +272,20 @@ function tab(id: string, sidebar: 'primary' | 'secondary') {
   assertEqual(fake.restoreCalls.length, 1, 'disable (single) restores the singleLayout slot')
   assertEqual(fake.restoreCalls[0]?.slot, fake.singleSlot, 'disable (single) picks the single slot')
 }
+// R2-1: dual mode with an EMPTY second drawer saves into singleLayout, so an
+// older dualLayout without second-drawer tabs must not win on OS exit.
+{
+  fresh()
+  fake.model = { secondary: [], closed: [] }
+  fake.snapshot = { detachedTabs: [], tabOrder: ['a', 'b'], closedTabIds: [] }
+  fake.secondSidebarEnabled = true
+  fake.dualSlot = { detachedTabs: [], tabOrder: ['b', 'a'] }
+  fake.singleSlot = { detachedTabs: [], tabOrder: ['a', 'b'], organization: { fresh: true } }
+  fake.host = {}
+  await applyOsModeChange({ osMode: true }, { osMode: false })
+  assertEqual(fake.restoreCalls.length, 1, 'R2-1: disable restores one non-OS slot')
+  assertEqual(fake.restoreCalls[0]?.slot, fake.singleSlot, 'R2-1: dual + empty-second-drawer dual slot → fresher single slot wins')
+}
 {
   // Missing/empty slot → no restore, no throw.
   fresh()

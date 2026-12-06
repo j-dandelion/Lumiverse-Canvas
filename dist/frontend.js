@@ -11812,8 +11812,16 @@ function osEntrySlotHasTabs() {
   return layoutHasTabs(entryOsSlot());
 }
 function osExitSlotHasTabs() {
-  const slot = getSettings().secondSidebarEnabled ? getDualLayoutSlot() : getSingleLayoutSlot();
-  return layoutHasTabs(slot);
+  return layoutHasTabs(exitNonOsSlot().slot);
+}
+function exitNonOsSlot() {
+  if (getSettings().secondSidebarEnabled) {
+    const dual = getDualLayoutSlot();
+    if (dual && Array.isArray(dual.detachedTabs) && dual.detachedTabs.length > 0) {
+      return { slot: dual, mode: "dual" };
+    }
+  }
+  return { slot: getSingleLayoutSlot() ?? null, mode: "single" };
 }
 async function runOsEnable() {
   setPersistOsOverride(true);
@@ -11869,8 +11877,7 @@ async function runOsDisable() {
     await withModeSwitchBarrier(async () => {
       snapshotOsSlotFromLive();
       cancelLayoutSave();
-      const dual = getSettings().secondSidebarEnabled;
-      const slot = dual ? getDualLayoutSlot() : getSingleLayoutSlot();
+      const { slot, mode } = exitNonOsSlot();
       const host = getHost();
       const hasTabs = !!slot && ((slot.detachedTabs?.length ?? 0) > 0 || (slot.tabOrder?.length ?? 0) > 0);
       if (slot && host && hasTabs) {
@@ -11878,7 +11885,7 @@ async function runOsDisable() {
         if (!result.ok) {
           dwarn(`[os] disable restore partial: ${result.reason ?? "unknown"}`);
         } else {
-          dlog("[os] disable: non-OS slot restored", { mode: dual ? "dual" : "single" });
+          dlog("[os] disable: non-OS slot restored", { mode });
         }
       }
       const after = getModel();
@@ -19893,6 +19900,15 @@ function buildPersistedBlob(model, resolve) {
   const lastWidth = lastPrimary?.width;
   const frozenOpen = typeof lastOpen === "boolean" ? lastOpen : basePrimary.open;
   const frozenWidth = typeof lastWidth === "number" ? lastWidth : basePrimary.width;
+  if (os) {
+    if (isDual)
+      setOsDualLayoutSlot(base);
+    else
+      setOsSingleLayoutSlot(base);
+  } else if (isDual)
+    setDualLayoutSlot(base);
+  else
+    setSingleLayoutSlot(base);
   return {
     ...base,
     primary: {
@@ -19911,6 +19927,15 @@ function refreshDualProfileAfterExplicitMove(before, after, intents, resolve) {
     return null;
   const movedTargets = new Map;
   for (const intent of intents) {
+    if (intent.t === "setOrganization") {
+      for (const key of before.secondary)
+        if (after.primary.includes(key))
+          movedTargets.set(key, "primary");
+      for (const key of before.primary)
+        if (after.secondary.includes(key))
+          movedTargets.set(key, "secondary");
+      continue;
+    }
     if (intent.t !== "move")
       continue;
     const from = sideOfKey(before, intent.key);

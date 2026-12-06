@@ -7,7 +7,7 @@ import type { HostPort, LiveTabId, ReconcileReport } from '../host/port'
 import { reconcile } from './reconcile'
 import { serializeModelToLayout, buildModelFromLayout, type LegacyLayout } from '../persist/layout-model'
 import { saveLayoutToDisk } from '../persist/layout-repo'
-import { getSingleLayoutSlot, getDualLayoutSlot, getOsSingleLayoutSlot, getOsDualLayoutSlot, setDualLayoutSlot, setOsDualLayoutSlot, isOsModeEnabled, getSettings, getLastLoadedLayout } from '../settings/state'
+import { getSingleLayoutSlot, getDualLayoutSlot, getOsSingleLayoutSlot, getOsDualLayoutSlot, setSingleLayoutSlot, setDualLayoutSlot, setOsSingleLayoutSlot, setOsDualLayoutSlot, isOsModeEnabled, getSettings, getLastLoadedLayout } from '../settings/state'
 import { dlog, dwarn } from '../debug/log'
 import { currentLifecycleGeneration, isLifecycleCurrent } from '../lifecycle/instance'
 
@@ -527,6 +527,16 @@ function buildPersistedBlob(model: LayoutModel, resolve: (key: TabKey) => string
   const lastWidth = lastPrimary?.width
   const frozenOpen = typeof lastOpen === 'boolean' ? lastOpen : basePrimary.open
   const frozenWidth = typeof lastWidth === 'number' ? lastWidth : basePrimary.width
+  // Keep the in-memory slot of the live mode in step with what this blob
+  // writes to disk. Mode transitions (OS enable/disable, Single/Dual) read
+  // the in-memory slots; without this they held the page-load copy, so an OS
+  // round trip restored — and then re-saved — a layout from before every
+  // folder/divider/order edit made since the page loaded (Round 2 R2-1).
+  if (os) {
+    if (isDual) setOsDualLayoutSlot(base)
+    else setOsSingleLayoutSlot(base)
+  } else if (isDual) setDualLayoutSlot(base)
+  else setSingleLayoutSlot(base)
   return {
     ...base,
     primary: {
@@ -558,6 +568,16 @@ function refreshDualProfileAfterExplicitMove(
   if (!getSettings().secondSidebarEnabled) return null
   const movedTargets = new Map<TabKey, Side>()
   for (const intent of intents) {
+    if (intent.t === 'setOrganization') {
+      // Configure Tabs' "Other drawer" and organization drags move tabs by
+      // rewriting the organization. Treat a side change there like an
+      // explicit move, so emptying the second drawer this way also refreshes
+      // the dual profile (otherwise an older profile with second-drawer tabs
+      // survives and a later mode restore resurrects it).
+      for (const key of before.secondary) if (after.primary.includes(key)) movedTargets.set(key, 'primary')
+      for (const key of before.primary) if (after.secondary.includes(key)) movedTargets.set(key, 'secondary')
+      continue
+    }
     if (intent.t !== 'move') continue
     const from = sideOfKey(before, intent.key)
     const to = sideOfKey(after, intent.key)
