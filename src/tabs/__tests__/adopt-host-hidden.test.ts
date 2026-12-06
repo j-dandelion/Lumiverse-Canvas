@@ -14,6 +14,7 @@ function assert(cond: unknown, msg: string) {
 }
 
 let _hostHidden: string[] = []
+let _marker: string[] | null = null
 const _writes: string[][] = []
 let _liveKeys = new Map<string, string>()
 const _dispatched: Array<{ key: string; hidden: boolean }> = []
@@ -22,9 +23,11 @@ let _modelHidden: string[] = []
 mock.module('../../dom/host-settings', () => ({
   // Lumiverse staging: the store is reachable only through the API fallback here.
   readHostHiddenTabIds: async () => _hostHidden.slice(),
-  writeHostHiddenTabIds: async (ids: string[]) => {
+  readHostReturnedHiddenTabIds: async () => (_marker ? _marker.slice() : null),
+  writeHostHiddenTabIds: async (ids: string[], _signal?: AbortSignal, marker?: string[] | null) => {
     _writes.push(ids.slice())
     _hostHidden = ids.slice()
+    if (marker !== undefined) _marker = marker ? marker.slice() : null
     return true
   },
 }))
@@ -108,6 +111,67 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
   const stop = startHostHiddenAdoption({ unhideVanillaTabs: () => false })
   await wait(50)
   assert(getCanvasHiddenTabIds().includes('council'), 'A5: adoption sees the written-back list')
+  stop()
+}
+
+// A6 (R2-6): core tabs hidden in OS mode are not handed back, and the
+// returned list is kept as the marker.
+{
+  _writes.length = 0
+  _marker = null
+  setCanvasHiddenTabIds(['characters', 'weaver', 'profile'])
+  returnHiddenTabsToHost({ unhideVanillaTabs: () => false })
+  await wait(20)
+  assert(_writes.length === 1 && _writes[0]!.join(',') === 'weaver', `A6: only non-core ids returned (${_writes[0]?.join(',')})`)
+  assert(_marker !== null && _marker.join(',') === 'weaver', 'A6: marker records the returned list')
+}
+
+// A7 (N1): a tab unhidden in Lumiverse while Canvas was off is unhidden in
+// Canvas too; one still hidden there stays hidden. The marker is cleared.
+{
+  _writes.length = 0
+  _dispatched.length = 0
+  _marker = ['weaver', 'council']
+  _hostHidden = ['council']
+  _modelHidden = ['builtin:weaver', 'builtin:council']
+  _liveKeys = new Map([['weaver', 'builtin:weaver'], ['council', 'builtin:council']])
+  setCanvasHiddenTabIds(['weaver', 'council'])
+  const stop = startHostHiddenAdoption({ unhideVanillaTabs: () => false })
+  await wait(400)
+  const ids = getCanvasHiddenTabIds()
+  assert(!ids.includes('weaver') && ids.includes('council'), `A7: Canvas list drops the unhidden tab (${ids.join(',')})`)
+  assert(_dispatched.some((d) => d.key === 'builtin:weaver' && !d.hidden), 'A7: model unhides weaver')
+  assert(!_dispatched.some((d) => d.key === 'builtin:council' && !d.hidden), 'A7: council stays hidden')
+  assert(_marker === null, 'A7: marker cleared')
+  stop()
+}
+
+// A8 (N1): every returned tab unhidden while off (empty host list) still
+// unhides them.
+{
+  _dispatched.length = 0
+  _marker = ['weaver']
+  _hostHidden = []
+  _modelHidden = ['builtin:weaver']
+  setCanvasHiddenTabIds(['weaver'])
+  const stop = startHostHiddenAdoption({ unhideVanillaTabs: () => false })
+  await wait(300)
+  assert(!getCanvasHiddenTabIds().includes('weaver'), 'A8: weaver unhidden with an empty host list')
+  assert(_dispatched.some((d) => d.key === 'builtin:weaver' && !d.hidden), 'A8: model unhides weaver')
+  assert(_marker === null, 'A8: marker cleared')
+  stop()
+}
+
+// A9: a plain reload (no marker, empty host list) changes nothing.
+{
+  _writes.length = 0
+  _dispatched.length = 0
+  _marker = null
+  _hostHidden = []
+  setCanvasHiddenTabIds(['weaver'])
+  const stop = startHostHiddenAdoption({ unhideVanillaTabs: () => false })
+  await wait(100)
+  assert(getCanvasHiddenTabIds().includes('weaver') && _writes.length === 0 && _dispatched.length === 0, 'A9: reload leaves hides alone')
   stop()
 }
 

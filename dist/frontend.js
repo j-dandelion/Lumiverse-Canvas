@@ -4373,12 +4373,23 @@ function readLiveHostHiddenTabIds() {
     return null;
   return Array.isArray(live.hiddenTabIds) ? live.hiddenTabIds.slice() : [];
 }
-function writeLiveHostHiddenTabIds(ids) {
+async function readHostReturnedHiddenTabIds(signal) {
+  const live = liveStoreState()?.drawerSettings;
+  const source = live && typeof live === "object" ? live : await readHostDrawerSettingsViaApi(signal);
+  const marker = source?.[RETURNED_HIDDEN_MARKER_KEY];
+  return Array.isArray(marker) ? marker.filter((id) => typeof id === "string") : null;
+}
+function writeLiveHostHiddenTabIds(ids, marker) {
   const state = liveStoreState();
   if (!state?.drawerSettings || typeof state.setSetting !== "function")
     return false;
   try {
-    state.setSetting("drawerSettings", { ...state.drawerSettings, hiddenTabIds: ids });
+    const next = { ...state.drawerSettings, hiddenTabIds: ids };
+    if (marker === null)
+      delete next[RETURNED_HIDDEN_MARKER_KEY];
+    else if (marker !== undefined)
+      next[RETURNED_HIDDEN_MARKER_KEY] = marker;
+    state.setSetting("drawerSettings", next);
   } catch (err) {
     dlog("writeLiveHostHiddenTabIds: store write failed", String(err));
     return false;
@@ -4400,10 +4411,13 @@ async function readHostHiddenTabIds(signal) {
   const viaApi = await readHostDrawerSettingsViaApi(signal);
   return viaApi ? Array.isArray(viaApi.hiddenTabIds) ? viaApi.hiddenTabIds.slice() : [] : null;
 }
-async function writeHostHiddenTabIds(ids, signal) {
-  if (writeLiveHostHiddenTabIds(ids))
+async function writeHostHiddenTabIds(ids, signal, marker) {
+  if (writeLiveHostHiddenTabIds(ids, marker))
     return true;
-  return writeHostDrawerSettingsViaApi({ hiddenTabIds: ids }, signal);
+  return writeHostDrawerSettingsViaApi({
+    hiddenTabIds: ids,
+    ...marker !== undefined ? { [RETURNED_HIDDEN_MARKER_KEY]: marker } : {}
+  }, signal);
 }
 async function readHostDrawerSettingsViaApi(signal) {
   const controller = new AbortController;
@@ -4486,7 +4500,7 @@ function subscribeHostCenterChatWithSidebar(onChange) {
     onChange(v);
   });
 }
-var _cachedDrawerSettings = null, _cachedSetSetting = null, _cacheTimestamp = 0, CACHE_TTL_MS = 3000, _drawerSettingsFromFiber = false, _testSetSetting = null, _settingsApiFetch = null, CENTER_CHAT_KEY = "centerChatWithSidebar";
+var _cachedDrawerSettings = null, _cachedSetSetting = null, _cacheTimestamp = 0, CACHE_TTL_MS = 3000, _drawerSettingsFromFiber = false, _testSetSetting = null, _settingsApiFetch = null, RETURNED_HIDDEN_MARKER_KEY = "canvasReturnedHiddenTabIds", CENTER_CHAT_KEY = "centerChatWithSidebar";
 var init_host_settings = __esm(() => {
   init_fiber();
   init_log();
@@ -10880,6 +10894,36 @@ async function waitForHostTabs(ids, live, rewriteHost, hideInModel = true) {
   if (pending.size > 0)
     dlog("[tabs] adopt host hidden: not rendered", { ids: [...pending] });
 }
+async function unhideInModel(ids, live) {
+  const pending = new Set(ids);
+  const started = Date.now();
+  while (pending.size > 0 && live() && Date.now() - started < MODEL_HIDE_TIMEOUT_MS) {
+    await Promise.resolve().then(() => init_dispatch());
+    const host = getHost();
+    const model = getModel();
+    if (host && model) {
+      const intents = [];
+      for (const id of pending) {
+        const key = host.findKey(id);
+        if (!key)
+          continue;
+        pending.delete(id);
+        if (model.hidden.includes(key))
+          intents.push({ t: "setHidden", key, hidden: false });
+      }
+      if (intents.length > 0) {
+        try {
+          await dispatchBatch(intents);
+        } catch (err) {
+          dlog("[tabs] unhide tabs unhidden while off: model update failed", String(err));
+        }
+      }
+    }
+    if (pending.size === 0)
+      break;
+    await new Promise((resolve) => setTimeout(resolve, MODEL_HIDE_POLL_MS));
+  }
+}
 function startHostHiddenAdoption(deps) {
   const generation = currentLifecycleGeneration();
   const controller = new AbortController;
@@ -10889,13 +10933,30 @@ function startHostHiddenAdoption(deps) {
     if (!live() || deps.unhideVanillaTabs())
       return;
     const hostIds = await readHostHiddenIds(controller.signal);
-    if (!live() || hostIds.length === 0 || deps.unhideVanillaTabs())
+    if (!live() || deps.unhideVanillaTabs())
       return;
-    setCanvasHiddenTabIds(mergeHiddenTabIdLists(getCanvasHiddenTabIds(), hostIds));
-    const ok = await writeHostHiddenIds([], controller.signal);
+    let returned = null;
+    try {
+      returned = await readHostReturnedHiddenTabIds(controller.signal);
+    } catch {
+      returned = null;
+    }
+    if (!live() || deps.unhideVanillaTabs())
+      return;
+    if (hostIds.length === 0 && returned === null)
+      return;
+    const hostSet = new Set(hostIds);
+    const unhidden = (returned ?? []).filter((id) => !hostSet.has(id));
+    const unhiddenSet = new Set(unhidden);
+    setCanvasHiddenTabIds(mergeHiddenTabIdLists(getCanvasHiddenTabIds().filter((id) => !unhiddenSet.has(id)), hostIds));
+    const ok = await writeHostHiddenIds([], controller.signal, null);
     if (!live())
       return;
-    dlog("[tabs] adopted Lumiverse hidden tabs", { ids: hostIds, clearedHost: ok });
+    dlog("[tabs] adopted Lumiverse hidden tabs", { ids: hostIds, unhidden, clearedHost: ok });
+    if (unhidden.length > 0)
+      unhideInModel(unhidden, live);
+    if (hostIds.length === 0)
+      return;
     try {
       syncHiddenTabsFromHost();
     } catch (err) {
@@ -10910,10 +10971,10 @@ function startHostHiddenAdoption(deps) {
 function returnHiddenTabsToHost(deps) {
   if (deps.unhideVanillaTabs())
     return;
-  const ids = getCanvasHiddenTabIds();
+  const ids = getCanvasHiddenTabIds().filter((id) => !isCoreTabId(id));
   if (ids.length === 0)
     return;
-  _pendingReturn = writeHostHiddenIds(ids).then((ok) => {
+  _pendingReturn = writeHostHiddenIds(ids, undefined, ids).then((ok) => {
     dlog("[tabs] returned hidden tabs to Lumiverse", { ids, ok });
   }, () => {
     return;
@@ -10922,6 +10983,7 @@ function returnHiddenTabsToHost(deps) {
 var _pendingReturn, writeHostHiddenIds, MODEL_HIDE_POLL_MS = 150, MODEL_HIDE_TIMEOUT_MS = 15000, HOST_REWRITE_AT_MS;
 var init_adopt_host_hidden = __esm(() => {
   init_host_settings();
+  init_core_tabs();
   init_log();
   init_canvas_hidden();
   init_hidden_tabs();

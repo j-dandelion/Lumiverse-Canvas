@@ -383,12 +383,34 @@ export function readLiveHostHiddenTabIds(): string[] | null {
   return Array.isArray(live.hiddenTabIds) ? live.hiddenTabIds.slice() : []
 }
 
-/** Replace the hidden-tab list through the live store. False when unreachable. */
-export function writeLiveHostHiddenTabIds(ids: string[]): boolean {
+/**
+ * N1: the hidden list Canvas handed back to Lumiverse when it was turned off,
+ * kept in Lumiverse's drawer settings. At the next boot, an id in this list
+ * that is missing from Lumiverse's list was unhidden while Canvas was off.
+ */
+export const RETURNED_HIDDEN_MARKER_KEY = 'canvasReturnedHiddenTabIds'
+
+/** The returned-list marker, or null when absent or unreadable. */
+export async function readHostReturnedHiddenTabIds(signal?: AbortSignal): Promise<string[] | null> {
+  const live = liveStoreState()?.drawerSettings as HostDrawerSettings | undefined
+  const source = live && typeof live === 'object'
+    ? live
+    : await readHostDrawerSettingsViaApi(signal)
+  const marker = source?.[RETURNED_HIDDEN_MARKER_KEY]
+  return Array.isArray(marker) ? marker.filter((id): id is string => typeof id === 'string') : null
+}
+
+/** Replace the hidden-tab list through the live store. False when unreachable.
+ *  `marker`: an array sets the returned-list marker, null removes it, and
+ *  undefined leaves it as it is. */
+export function writeLiveHostHiddenTabIds(ids: string[], marker?: string[] | null): boolean {
   const state = liveStoreState()
   if (!state?.drawerSettings || typeof state.setSetting !== 'function') return false
   try {
-    state.setSetting('drawerSettings', { ...state.drawerSettings, hiddenTabIds: ids })
+    const next: HostDrawerSettings = { ...state.drawerSettings, hiddenTabIds: ids }
+    if (marker === null) delete next[RETURNED_HIDDEN_MARKER_KEY]
+    else if (marker !== undefined) next[RETURNED_HIDDEN_MARKER_KEY] = marker
+    state.setSetting('drawerSettings', next)
   } catch (err) {
     dlog('writeLiveHostHiddenTabIds: store write failed', String(err))
     return false
@@ -423,9 +445,16 @@ export async function readHostHiddenTabIds(signal?: AbortSignal): Promise<string
  * save path; falls back to the settings API, which Lumiverse only applies
  * when it has no unsaved settings of its own.
  */
-export async function writeHostHiddenTabIds(ids: string[], signal?: AbortSignal): Promise<boolean> {
-  if (writeLiveHostHiddenTabIds(ids)) return true
-  return writeHostDrawerSettingsViaApi({ hiddenTabIds: ids }, signal)
+export async function writeHostHiddenTabIds(
+  ids: string[],
+  signal?: AbortSignal,
+  marker?: string[] | null,
+): Promise<boolean> {
+  if (writeLiveHostHiddenTabIds(ids, marker)) return true
+  return writeHostDrawerSettingsViaApi({
+    hiddenTabIds: ids,
+    ...(marker !== undefined ? { [RETURNED_HIDDEN_MARKER_KEY]: marker } : {}),
+  }, signal)
 }
 
 /**

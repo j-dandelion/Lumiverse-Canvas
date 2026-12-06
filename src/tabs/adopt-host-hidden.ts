@@ -14,8 +14,18 @@
 //
 // With "Keep all Lumiverse tabs available" on, unhide-vanilla.ts owns the
 // list instead: it clears it and shows the tabs.
+//
+// N1: the list handed back at turn-off is also kept as a marker in
+// Lumiverse's drawer settings. A tab in the marker that is missing from
+// Lumiverse's list at the next boot was unhidden in Lumiverse while Canvas
+// was off, so Canvas unhides it too instead of hiding it again.
 
-import { readHostHiddenTabIds, writeHostHiddenTabIds } from '../dom/host-settings'
+import {
+  readHostHiddenTabIds,
+  readHostReturnedHiddenTabIds,
+  writeHostHiddenTabIds,
+} from '../dom/host-settings'
+import { isCoreTabId } from './core-tabs'
 import { dlog } from '../debug/log'
 import { currentLifecycleGeneration, isLifecycleCurrent } from '../lifecycle/instance'
 import {
@@ -94,6 +104,35 @@ export async function waitForHostTabs(
   if (pending.size > 0) dlog('[tabs] adopt host hidden: not rendered', { ids: [...pending] })
 }
 
+/** Unhide each id in the owned model once Canvas can resolve its key. */
+async function unhideInModel(ids: readonly string[], live: () => boolean): Promise<void> {
+  const pending = new Set(ids)
+  const started = Date.now()
+  while (pending.size > 0 && live() && Date.now() - started < MODEL_HIDE_TIMEOUT_MS) {
+    const { dispatchBatch, getHost, getModel } = await import('../recon/dispatch')
+    const host = getHost()
+    const model = getModel()
+    if (host && model) {
+      const intents: Array<{ t: 'setHidden'; key: string; hidden: false }> = []
+      for (const id of pending) {
+        const key = host.findKey(id)
+        if (!key) continue
+        pending.delete(id)
+        if (model.hidden.includes(key)) intents.push({ t: 'setHidden', key, hidden: false })
+      }
+      if (intents.length > 0) {
+        try {
+          await dispatchBatch(intents)
+        } catch (err) {
+          dlog('[tabs] unhide tabs unhidden while off: model update failed', String(err))
+        }
+      }
+    }
+    if (pending.size === 0) break
+    await new Promise((resolve) => setTimeout(resolve, MODEL_HIDE_POLL_MS))
+  }
+}
+
 /**
  * Move Lumiverse's hidden-tab list into Canvas's hidden list once at boot.
  * Returns a stop function that cancels an unfinished read or write.
@@ -109,14 +148,32 @@ export function startHostHiddenAdoption(deps: AdoptHostHiddenDeps): () => void {
     await _pendingReturn
     if (!live() || deps.unhideVanillaTabs()) return
     const hostIds = await readHostHiddenIds(controller.signal)
-    if (!live() || hostIds.length === 0 || deps.unhideVanillaTabs()) return
+    if (!live() || deps.unhideVanillaTabs()) return
+    let returned: string[] | null = null
+    try {
+      returned = await readHostReturnedHiddenTabIds(controller.signal)
+    } catch {
+      returned = null
+    }
+    if (!live() || deps.unhideVanillaTabs()) return
+    if (hostIds.length === 0 && returned === null) return
+
+    // N1: tabs Canvas handed back that Lumiverse no longer hides.
+    const hostSet = new Set(hostIds)
+    const unhidden = (returned ?? []).filter((id) => !hostSet.has(id))
+    const unhiddenSet = new Set(unhidden)
 
     // Canvas's list first, so the tabs are already hidden for Canvas when
     // Lumiverse renders their buttons and the inventory picks them up.
-    setCanvasHiddenTabIds(mergeHiddenTabIdLists(getCanvasHiddenTabIds(), hostIds))
-    const ok = await writeHostHiddenIds([], controller.signal)
+    setCanvasHiddenTabIds(mergeHiddenTabIdLists(
+      getCanvasHiddenTabIds().filter((id) => !unhiddenSet.has(id)),
+      hostIds,
+    ))
+    const ok = await writeHostHiddenIds([], controller.signal, null)
     if (!live()) return
-    dlog('[tabs] adopted Lumiverse hidden tabs', { ids: hostIds, clearedHost: ok })
+    dlog('[tabs] adopted Lumiverse hidden tabs', { ids: hostIds, unhidden, clearedHost: ok })
+    if (unhidden.length > 0) void unhideInModel(unhidden, live)
+    if (hostIds.length === 0) return
     try {
       syncHiddenTabsFromHost()
     } catch (err) {
@@ -138,9 +195,11 @@ export function startHostHiddenAdoption(deps: AdoptHostHiddenDeps): () => void {
  */
 export function returnHiddenTabsToHost(deps: AdoptHostHiddenDeps): void {
   if (deps.unhideVanillaTabs()) return
-  const ids = getCanvasHiddenTabIds()
+  // R2-6: Lumiverse never hides its core tabs and ignores them in this list,
+  // so a core tab hidden in OS mode is not handed back.
+  const ids = getCanvasHiddenTabIds().filter((id) => !isCoreTabId(id))
   if (ids.length === 0) return
-  _pendingReturn = writeHostHiddenIds(ids).then((ok) => {
+  _pendingReturn = writeHostHiddenIds(ids, undefined, ids).then((ok) => {
     dlog('[tabs] returned hidden tabs to Lumiverse', { ids, ok })
   }, () => undefined)
 }
