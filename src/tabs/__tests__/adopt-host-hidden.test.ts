@@ -123,7 +123,7 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
   returnHiddenTabsToHost({ unhideVanillaTabs: () => false })
   await wait(20)
   assert(_writes.length === 1 && _writes[0]!.join(',') === 'weaver', `A6: only non-core ids returned (${_writes[0]?.join(',')})`)
-  assert(_marker !== null && _marker.join(',') === 'weaver', 'A6: marker records the returned list')
+  assert((_marker as string[] | null)?.join(',') === 'weaver', 'A6: marker records the returned list')
 }
 
 // A7 (N1): a tab unhidden in Lumiverse while Canvas was off is unhidden in

@@ -148,8 +148,9 @@ function assertEqual<T>(actual: T, expected: T, msg: string) {
     (v) => calls.push('re:' + v),
     { reselect: true },
   )
-  plain.root.children[0].click()
-  re.root.children[0].click()
+  const clickFirst = (root: HTMLElement) => { (root.children[0] as unknown as { click(): void }).click() }
+  clickFirst(plain.root)
+  clickFirst(re.root)
   assertEqual(calls.join(','), 're:top', 'reselect reports a click on the selected option')
 }
 
