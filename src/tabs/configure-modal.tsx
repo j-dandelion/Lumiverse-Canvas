@@ -3,8 +3,10 @@
 //
 // Renders as a fixed overlay with a two-column layout. Left/right column
 // mapping depends on the main drawer side (leftColumnIsSecondary). Edits
-// auto-commit immediately (toggle hide, swap side, drag-end). Cancel closes
-// without rollback. Done closes when clean (or flushes residual dirty first).
+// auto-commit immediately (toggle hide, swap side, drag-end). Cancel commits
+// the draft the modal opened with, undoing the session's edits (N3); a drawer
+// mode switch made from the footer resets that point. Done closes when clean
+// (or flushes residual dirty first).
 //
 // Styled to match host Lumiverse ConfigureDrawerTabsModal within the
 // structural deltas of dual-drawer columns + draft footer.
@@ -59,6 +61,8 @@ let _modalContainer: HTMLElement | null = null
 let _openInProgress = false
 let _draftRef: ConfigureDraft | null = null
 let _baseSnapshotRef: BaseSnapshot | null = null
+/** N3: the draft as the modal opened (or as a mode switch rebuilt it). */
+let _openDraftRef: ConfigureDraft | null = null
 /**
  * Bumped whenever open/refresh installs a new live draft+base. Successful
  * auto-commits only rebase base when the epoch is unchanged — so a mid-flight
@@ -1525,7 +1529,10 @@ interface ModalProps {
   onSwapSide: () => void
   onToggleHide: (tabId: string, hidden: boolean) => void
   onToggleSecondDrawer: () => void
+  /** Cancel button: undo this session's edits, then close (N3). */
   onCancel: () => void
+  /** Escape, backdrop and the close button: keep the edits and close. */
+  onClose: () => void
   onDone: () => void
 }
 
@@ -1535,7 +1542,7 @@ function ConfigureTabsModalInner(props: ModalProps) {
     commitError, committing,
     secondDrawerEnabled,
     onSwapSide, onToggleHide, onToggleSecondDrawer,
-    onCancel, onDone,
+    onCancel, onClose, onDone,
   } = props
 
   const leftIsSecondaryVal = leftColumnIsSecondary(draft.drawerSide)
@@ -1549,8 +1556,8 @@ function ConfigureTabsModalInner(props: ModalProps) {
   // Ref-based latest values for document-level Escape handler
   const committingRef = useRef(committing)
   committingRef.current = committing
-  const cancelRef = useRef(onCancel)
-  cancelRef.current = onCancel
+  const cancelRef = useRef(onClose)
+  cancelRef.current = onClose
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -1894,7 +1901,7 @@ function ConfigureTabsModalInner(props: ModalProps) {
     <div
       class="canvas-configure-tabs-overlay"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onCancel()
+        if (e.target === e.currentTarget) onClose()
       }}
     >
       <div class="canvas-configure-tabs-dialog" onClick={(e) => e.stopPropagation()}>
@@ -1908,7 +1915,7 @@ function ConfigureTabsModalInner(props: ModalProps) {
                 class="canvas-configure-tabs-close"
                 type="button"
                 title="Close"
-                onClick={() => onCancel()}
+                onClick={() => onClose()}
                 onPointerDown={(e) => e.stopPropagation()}
               >
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -2149,6 +2156,7 @@ export async function openConfigureTabsModal(focusItemId?: string): Promise<void
 
     const { draft, base, catalog } = buildLiveDraftAndBase()
     _draftRef = draft
+    _openDraftRef = draft
     _baseSnapshotRef = base
     _baseEpoch++
     dlog('[configure-modal] open (draft built from live)')
@@ -2176,6 +2184,9 @@ export function refreshConfigureDraftFromLive(): void {
   if (!_modalContainer) return
   const { draft, base, catalog } = buildLiveDraftAndBase()
   _draftRef = draft
+  // The mode switch is not undone by Cancel, so its result is the new
+  // rollback point.
+  _openDraftRef = draft
   _baseSnapshotRef = base
   _baseEpoch++
   dlog('[configure-modal] refresh from live (draft rebuilt)')
@@ -2284,7 +2295,27 @@ function renderModal(
           dwarn('[configure-modal] second-drawer-mode import failed:', err)
         })
       }}
-      onCancel={() => {
+      onClose={() => { closeConfigureTabsModal() }}
+      onCancel={async () => {
+        // N3: Cancel undoes this session's edits. Let in-flight edits land
+        // first, then commit the draft the modal opened with.
+        const openDraft = _openDraftRef
+        if (!_draftRef || !_baseSnapshotRef || !openDraft) { closeConfigureTabsModal(); return }
+        renderModal(_draftRef, catalog, null, true)
+        try {
+          await flushConfigureCommits()
+        } catch (err) {
+          dwarn('[configure-modal] Cancel flush failed:', err)
+        }
+        if (!_baseSnapshotRef || _openDraftRef !== openDraft) { closeConfigureTabsModal(); return }
+        if (isDraftDirty(openDraft, _baseSnapshotRef)) {
+          _draftRef = openDraft
+          const result: CommitResult = await commitDraftToOwnedModel(openDraft)
+          if (!result.ok) {
+            if (!result.superseded && _draftRef) renderModal(_draftRef, catalog, result.error, false)
+            return
+          }
+        }
         closeConfigureTabsModal()
       }}
       onDone={async () => {
@@ -2328,6 +2359,7 @@ function unmountModal(): void {
   _modalContainer.remove()
   _modalContainer = null
   _draftRef = null
+  _openDraftRef = null
   _baseSnapshotRef = null
   clearDragState()
   // Restore body scroll

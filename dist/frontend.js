@@ -15358,14 +15358,15 @@ function ConfigureTabsModalInner(props) {
     onToggleHide,
     onToggleSecondDrawer,
     onCancel,
+    onClose,
     onDone
   } = props;
   const leftIsSecondaryVal = leftColumnIsSecondary(draft.drawerSide);
   const mobileTaskbarSingle = (getSettings().osMode || getSettings().taskbarMode && getSettings().moveControlsToOuterEdge) && _isMobileViewportForConfigure();
   const committingRef = A2(committing);
   committingRef.current = committing;
-  const cancelRef = A2(onCancel);
-  cancelRef.current = onCancel;
+  const cancelRef = A2(onClose);
+  cancelRef.current = onClose;
   y2(() => {
     const handler = (e) => {
       if (e.key === "Escape" && !e.defaultPrevented) {
@@ -15720,7 +15721,7 @@ function ConfigureTabsModalInner(props) {
     class: "canvas-configure-tabs-overlay",
     onClick: (e) => {
       if (e.target === e.currentTarget)
-        onCancel();
+        onClose();
     },
     children: /* @__PURE__ */ u3("div", {
       class: "canvas-configure-tabs-dialog",
@@ -15741,7 +15742,7 @@ function ConfigureTabsModalInner(props) {
                     class: "canvas-configure-tabs-close",
                     type: "button",
                     title: "Close",
-                    onClick: () => onCancel(),
+                    onClick: () => onClose(),
                     onPointerDown: (e) => e.stopPropagation(),
                     children: /* @__PURE__ */ u3("svg", {
                       viewBox: "0 0 24 24",
@@ -15936,6 +15937,7 @@ async function openConfigureTabsModal(focusItemId) {
     document.body.style.overflow = "hidden";
     const { draft, base, catalog } = buildLiveDraftAndBase();
     _draftRef = draft;
+    _openDraftRef = draft;
     _baseSnapshotRef = base;
     _baseEpoch++;
     dlog("[configure-modal] open (draft built from live)");
@@ -15952,6 +15954,7 @@ function refreshConfigureDraftFromLive() {
     return;
   const { draft, base, catalog } = buildLiveDraftAndBase();
   _draftRef = draft;
+  _openDraftRef = draft;
   _baseSnapshotRef = base;
   _baseEpoch++;
   dlog("[configure-modal] refresh from live (draft rebuilt)");
@@ -16020,7 +16023,34 @@ function renderModal(draft, catalog, commitError, committing) {
         dwarn("[configure-modal] second-drawer-mode import failed:", err);
       });
     },
-    onCancel: () => {
+    onClose: () => {
+      closeConfigureTabsModal();
+    },
+    onCancel: async () => {
+      const openDraft = _openDraftRef;
+      if (!_draftRef || !_baseSnapshotRef || !openDraft) {
+        closeConfigureTabsModal();
+        return;
+      }
+      renderModal(_draftRef, catalog, null, true);
+      try {
+        await flushConfigureCommits();
+      } catch (err) {
+        dwarn("[configure-modal] Cancel flush failed:", err);
+      }
+      if (!_baseSnapshotRef || _openDraftRef !== openDraft) {
+        closeConfigureTabsModal();
+        return;
+      }
+      if (isDraftDirty(openDraft, _baseSnapshotRef)) {
+        _draftRef = openDraft;
+        const result = await commitDraftToOwnedModel(openDraft);
+        if (!result.ok) {
+          if (!result.superseded && _draftRef)
+            renderModal(_draftRef, catalog, result.error, false);
+          return;
+        }
+      }
       closeConfigureTabsModal();
     },
     onDone: async () => {
@@ -16055,11 +16085,12 @@ function unmountModal() {
   _modalContainer.remove();
   _modalContainer = null;
   _draftRef = null;
+  _openDraftRef = null;
   _baseSnapshotRef = null;
   clearDragState2();
   document.body.style.overflow = "";
 }
-var _modalContainer = null, _openInProgress = false, _draftRef = null, _baseSnapshotRef = null, _baseEpoch = 0, _dragTabId = null, _dragFromSide = null, _organizationDragId = null, _organizationDropTargetKey = null, _organizationFolderDwell = null, _organizationFolderDwellId = null, _organizationFlipGeneration = 0, _organizationFlipTokens, _tabFlipGeneration = 0, _dragActive = false, _dragOverlay = null, _dragOffsetX = 0, _dragOffsetY = 0, _dragStartX = 0, _dragStartY = 0, _lastDropTarget = null, _flipRects = null, _dragMoveHandler = null, _dragUpHandler = null, _dragRafId = null, _settleTimer2 = null, _settleCompletion = null, _settling = false, _commitPromise = null, _dragDraftSnapshot = null, _lastPointerX = 0, _lastPointerY = 0, _autoScrollContainer = null, _autoScrollDir = 0, _autoScrollRaf = null, SETTLE_DURATION_MS2 = 140, SETTLE_MIN_DISTANCE_PX2 = 2, AUTOSCROLL_EDGE_PX = 56, AUTOSCROLL_SPEED_PX = 14, MODAL_STYLE_ID = "canvas-configure-tabs-styles", _catalogRef;
+var _modalContainer = null, _openInProgress = false, _draftRef = null, _baseSnapshotRef = null, _openDraftRef = null, _baseEpoch = 0, _dragTabId = null, _dragFromSide = null, _organizationDragId = null, _organizationDropTargetKey = null, _organizationFolderDwell = null, _organizationFolderDwellId = null, _organizationFlipGeneration = 0, _organizationFlipTokens, _tabFlipGeneration = 0, _dragActive = false, _dragOverlay = null, _dragOffsetX = 0, _dragOffsetY = 0, _dragStartX = 0, _dragStartY = 0, _lastDropTarget = null, _flipRects = null, _dragMoveHandler = null, _dragUpHandler = null, _dragRafId = null, _settleTimer2 = null, _settleCompletion = null, _settling = false, _commitPromise = null, _dragDraftSnapshot = null, _lastPointerX = 0, _lastPointerY = 0, _autoScrollContainer = null, _autoScrollDir = 0, _autoScrollRaf = null, SETTLE_DURATION_MS2 = 140, SETTLE_MIN_DISTANCE_PX2 = 2, AUTOSCROLL_EDGE_PX = 56, AUTOSCROLL_SPEED_PX = 14, MODAL_STYLE_ID = "canvas-configure-tabs-styles", _catalogRef;
 var init_configure_modal = __esm(() => {
   init_configure_organization();
   init_preact_module();
