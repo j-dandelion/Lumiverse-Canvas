@@ -7,6 +7,7 @@ import type { HostPort, LiveTabId, ReconcileReport } from '../host/port'
 import { reconcile } from './reconcile'
 import { serializeModelToLayout, buildModelFromLayout, type LegacyLayout } from '../persist/layout-model'
 import { saveLayoutToDisk } from '../persist/layout-repo'
+import { noteModelDrawerWidths } from '../layout/desktop-widths'
 import { getSingleLayoutSlot, getDualLayoutSlot, getOsSingleLayoutSlot, getOsDualLayoutSlot, setSingleLayoutSlot, setDualLayoutSlot, setOsSingleLayoutSlot, setOsDualLayoutSlot, isOsModeEnabled, getSettings, getLastLoadedLayout } from '../settings/state'
 import { dlog, dwarn } from '../debug/log'
 import { currentLifecycleGeneration, isLifecycleCurrent } from '../lifecycle/instance'
@@ -124,6 +125,7 @@ function commitModel(next: LayoutModel | null): void {
   if (_model === next) return
   _model = next
   if (next === null) return
+  noteModelDrawerWidths(next.drawers.primary.width, next.drawers.secondary.width)
   for (const cb of Array.from(_modelSubscribers)) {
     try { cb() } catch { /* subscriber errors must not break the queue */ }
   }

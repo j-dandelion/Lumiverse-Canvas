@@ -38,6 +38,7 @@ import {
   findMainTabButton,
 } from '../../tabs/buttons'
 import { getModel } from '../../recon/dispatch'
+import { isPhoneWidthActive } from '../../layout/desktop-widths'
 import { navigateHostTab } from '../../tabs/host-navigation'
 import { drawerObserver } from '../../sidebar/drawer-observer'
 import { liveIdForKey, keyForLiveId, type TabShape } from '../../tabs/identity'
@@ -127,6 +128,18 @@ function emitWorldChanged(): void {
 // ---------------------------------------------------------------------------
 // Helper: read secondary width from CSS custom property
 // ---------------------------------------------------------------------------
+/** ≤600px, the shared mobile breakpoint (local copy: importing
+ *  sidebar/mobile-exclusion here would pull the shell graph into the host
+ *  adapter's load chain). */
+function isPhoneViewport(): boolean {
+  try {
+    return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      && window.matchMedia('(max-width: 600px)').matches
+  } catch {
+    return false
+  }
+}
+
 function readSecondaryWidth(): number {
   if (typeof document === 'undefined') return DEFAULT_WIDTH
   return parseFloat(document.documentElement.style.getPropertyValue(SECONDARY_WIDTH_VAR)) || DEFAULT_WIDTH
@@ -504,11 +517,21 @@ export class LumiverseHost implements HostPort {
       }
     }
     const primaryOpen = shellOwnsPrimary ? shellPrimaryOpen : isMainDrawerOpen()
-    const primaryWidth = shellOwnsPrimary
+    let primaryWidth = shellOwnsPrimary
       ? (shellPrimaryWidth || getMainDrawerWidth() || DEFAULT_WIDTH)
       : (getMainDrawerWidth() || DEFAULT_WIDTH)
     const secondaryOpen = isSecondarySidebarOpen()
-    const secondaryWidth = readSecondaryWidth()
+    let secondaryWidth = readSecondaryWidth()
+    // Phone-sized screens draw both drawers full-bleed, so the live widths
+    // are the screen width, not a choice the member made. Report the model's
+    // own (desktop) widths instead, or the next save overwrote them with
+    // e.g. 390px and desktop came back with phone-width drawers (Round 2 M5).
+    const owned = getModel()
+    if (owned) {
+      const phone = isPhoneViewport()
+      if (phone || isPhoneWidthActive('primary')) primaryWidth = owned.drawers.primary.width
+      if (phone || isPhoneWidthActive('secondary')) secondaryWidth = owned.drawers.secondary.width
+    }
 
     return {
       // Organization order is model-owned; the native DOM includes nested,

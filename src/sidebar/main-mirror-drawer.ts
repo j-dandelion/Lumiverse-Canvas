@@ -14,6 +14,7 @@
 //
 // Canvas-only — no Lumiverse source changes.
 
+import { getModelDrawerWidth, setPhoneWidthActive } from '../layout/desktop-widths'
 import { getMainPanelContent, getMainSidebar, getMainWrapper, getMainDrawerWidth } from '../dom/lumiverse'
 import { clampSidebarWidth } from '../dom/clamp'
 import { findHostStoreApi, getMainDrawerSide, isMainDrawerOpen } from '../store'
@@ -218,12 +219,16 @@ export function persistCanvasMainOpenState(): void {
   // parity) instead of waiting for the next host-sync. Dynamic import keeps
   // the module graph cycle-free; a failed dispatch is swallowed — the next
   // host-sync re-converges the model from the shell via observe().
+  const phoneViewport = isMobileViewport()
   void import('../recon/dispatch')
     .then((m) => m.dispatch({
       t: 'setDrawer',
       side: 'primary',
       open: _open,
-      width: readWidthCssVar(MAIN_MIRROR_WIDTH_VAR, 420),
+      // On a phone the var holds the full-bleed screen width, not the
+      // member's drawer width: persisting it replaced the desktop width
+      // (Round 2 M5). Open state only there.
+      ...(phoneViewport ? {} : { width: readWidthCssVar(MAIN_MIRROR_WIDTH_VAR, 420) }),
     }))
     .catch((err: unknown) => {
       dwarn(`[main-mirror] setDrawer(primary) dispatch failed: ${err}`)
@@ -587,6 +592,7 @@ export function syncMainMirrorToViewport(): void {
       // Host zooms its children — innerWidth is device-px; un-scale to CSS px
       // (same approximation createDrawerShell uses for the transform var).
       const w = Math.round(window.innerWidth / readUiScale())
+      setPhoneWidthActive('primary', true)
       document.documentElement.style.setProperty(MAIN_MIRROR_WIDTH_VAR, `${w}px`)
       _shell.drawer.style.width = FULL_BLEED_WIDTH_EXPR
       _shell.wrapper.style.transform = _open
@@ -597,11 +603,18 @@ export function syncMainMirrorToViewport(): void {
       const handles = _shell.drawer.querySelectorAll('.sidebar-ux-resize-handle')
       for (const h of Array.from(handles)) (h as HTMLElement).remove()
     } else {
-      const w = _desktopWidth != null
-        ? Math.ceil(clampSidebarWidth(_desktopWidth))
-        : readWidthCssVar(MAIN_MIRROR_WIDTH_VAR, 420)
+      // The model holds the member's desktop width (phone phases never
+      // write it). Prefer it: the width captured at cross-down can itself be
+      // the phone width when the page loaded on a phone (Round 2 M5).
+      const modelWidth = getModelDrawerWidth('primary')
+      const w = modelWidth != null
+        ? Math.ceil(clampSidebarWidth(modelWidth))
+        : _desktopWidth != null
+          ? Math.ceil(clampSidebarWidth(_desktopWidth))
+          : readWidthCssVar(MAIN_MIRROR_WIDTH_VAR, 420)
       _desktopWidth = null
       document.documentElement.style.setProperty(MAIN_MIRROR_WIDTH_VAR, `${w}px`)
+      setPhoneWidthActive('primary', false)
       _shell.drawer.style.width = `var(${MAIN_MIRROR_WIDTH_VAR}, 420px)`
       _shell.wrapper.style.transform = _open
         ? 'translateX(0)'

@@ -1429,6 +1429,27 @@ function foldIntents(model, intents) {
 }
 var init_reduce = () => {};
 
+// src/layout/desktop-widths.ts
+function noteModelDrawerWidths(primary, secondary) {
+  if (Number.isFinite(primary) && primary > 0)
+    _primary = primary;
+  if (Number.isFinite(secondary) && secondary > 0)
+    _secondary = secondary;
+}
+function getModelDrawerWidth(side) {
+  return side === "primary" ? _primary : _secondary;
+}
+function setPhoneWidthActive(side, active) {
+  _phoneWidthActive[side] = active;
+}
+function isPhoneWidthActive(side) {
+  return _phoneWidthActive[side];
+}
+var _primary = null, _secondary = null, _phoneWidthActive;
+var init_desktop_widths = __esm(() => {
+  _phoneWidthActive = { primary: false, secondary: false };
+});
+
 // src/dom/motion-prefs.ts
 function prefersReducedMotion() {
   if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
@@ -18577,11 +18598,12 @@ function bumpResizeHandles() {
   mountResizeHandles();
 }
 function persistCanvasMainOpenState() {
+  const phoneViewport = isMobileViewport();
   Promise.resolve().then(() => (init_dispatch(), {})).then((m) => dispatch({
     t: "setDrawer",
     side: "primary",
     open: _open,
-    width: readWidthCssVar(MAIN_MIRROR_WIDTH_VAR, 420)
+    ...phoneViewport ? {} : { width: readWidthCssVar(MAIN_MIRROR_WIDTH_VAR, 420) }
   })).catch((err) => {
     dwarn(`[main-mirror] setDrawer(primary) dispatch failed: ${err}`);
   });
@@ -18844,6 +18866,7 @@ function syncMainMirrorToViewport() {
         _desktopWidth = cur > 0 ? cur : null;
       }
       const w = Math.round(window.innerWidth / readUiScale());
+      setPhoneWidthActive("primary", true);
       document.documentElement.style.setProperty(MAIN_MIRROR_WIDTH_VAR, `${w}px`);
       _shell.drawer.style.width = FULL_BLEED_WIDTH_EXPR;
       _shell.wrapper.style.transform = _open ? "translateX(0)" : `translateX(${closedTransformPx(_shell.side, w)}px)`;
@@ -18851,9 +18874,11 @@ function syncMainMirrorToViewport() {
       for (const h of Array.from(handles))
         h.remove();
     } else {
-      const w = _desktopWidth != null ? Math.ceil(clampSidebarWidth(_desktopWidth)) : readWidthCssVar(MAIN_MIRROR_WIDTH_VAR, 420);
+      const modelWidth = getModelDrawerWidth("primary");
+      const w = modelWidth != null ? Math.ceil(clampSidebarWidth(modelWidth)) : _desktopWidth != null ? Math.ceil(clampSidebarWidth(_desktopWidth)) : readWidthCssVar(MAIN_MIRROR_WIDTH_VAR, 420);
       _desktopWidth = null;
       document.documentElement.style.setProperty(MAIN_MIRROR_WIDTH_VAR, `${w}px`);
+      setPhoneWidthActive("primary", false);
       _shell.drawer.style.width = `var(${MAIN_MIRROR_WIDTH_VAR}, 420px)`;
       _shell.wrapper.style.transform = _open ? "translateX(0)" : `translateX(${closedTransformPx(_shell.side, w)}px)`;
       Promise.resolve().then(() => (init_main_tab_pin(), {})).then((m) => reconcileMainTabListPin()).catch(() => {});
@@ -19266,6 +19291,7 @@ function teardownMainMirror(opts) {
 }
 var CONTENT_MARK_ATTR = "data-canvas-main-panel-content", _active3 = false, _open = false, _shell = null, _pinSpacer2 = null, _tabListRestoreParent = null, _tabListRestoreNext = null, _contentEl = null, _contentRestoreParent = null, _contentRestoreNext = null, _mountedSide = null, _desktopWidth = null;
 var init_main_mirror_drawer = __esm(() => {
+  init_desktop_widths();
   init_store();
   init_state();
   init_log();
@@ -19675,6 +19701,7 @@ function commitModel(next) {
   _model = next;
   if (next === null)
     return;
+  noteModelDrawerWidths(next.drawers.primary.width, next.drawers.secondary.width);
   for (const cb of Array.from(_modelSubscribers)) {
     try {
       cb();
@@ -20560,6 +20587,7 @@ var init_dispatch = __esm(() => {
   init_reconcile();
   init_layout_model();
   init_layout_repo();
+  init_desktop_widths();
   init_state();
   init_log();
   _queue = Promise.resolve();
@@ -22119,6 +22147,7 @@ function syncCssVarToDrawerWidth() {
     if (isFinite(current) && _desktopCssVarValue === null) {
       _desktopCssVarValue = current;
     }
+    setPhoneWidthActive("secondary", true);
     const drawer = getSecondaryDrawer();
     const measured = drawer?.offsetWidth ?? 0;
     if (measured > 0) {
@@ -22128,7 +22157,12 @@ function syncCssVarToDrawerWidth() {
       el.style.setProperty(SECONDARY_WIDTH_VAR, `${Math.round(window.innerWidth / uiScale)}px`);
     }
   } else {
-    if (_desktopCssVarValue !== null) {
+    const modelWidth = getModelDrawerWidth("secondary");
+    setPhoneWidthActive("secondary", false);
+    if (modelWidth != null) {
+      el.style.setProperty(SECONDARY_WIDTH_VAR, `${modelWidth}px`);
+      _desktopCssVarValue = null;
+    } else if (_desktopCssVarValue !== null) {
       el.style.setProperty(SECONDARY_WIDTH_VAR, `${_desktopCssVarValue}px`);
       _desktopCssVarValue = null;
     } else {
@@ -22235,6 +22269,8 @@ function startMobileExclusion(onViewportChange) {
     syncHostMainDrawerToMobileWidth();
   }
   _onMediaChange3 = (e) => {
+    if (!e.matches)
+      _updateDrawerWidth();
     onViewportChange?.(e.matches);
     Promise.resolve().then(() => (init_main_mirror_drawer(), {})).then((m) => syncMainMirrorToViewport()).catch(() => {});
     if (e.matches) {
@@ -22323,6 +22359,7 @@ var init_mobile_exclusion = __esm(() => {
   init_main_persist();
   init_secondary();
   init_animation();
+  init_desktop_widths();
 });
 
 // src/tabs/activation-handoff.ts
@@ -29989,6 +30026,7 @@ init_secondary();
 init_secondary_drawer();
 init_buttons();
 init_dispatch();
+init_desktop_widths();
 init_host_navigation();
 init_drawer_observer();
 init_identity();
@@ -30031,6 +30069,13 @@ var _worldNotifies = new Set;
 function emitWorldChanged() {
   for (const notify of Array.from(_worldNotifies))
     notify();
+}
+function isPhoneViewport() {
+  try {
+    return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(max-width: 600px)").matches;
+  } catch {
+    return false;
+  }
 }
 function readSecondaryWidth2() {
   if (typeof document === "undefined")
@@ -30218,9 +30263,17 @@ class LumiverseHost {
       } catch {}
     }
     const primaryOpen = shellOwnsPrimary ? shellPrimaryOpen : isMainDrawerOpen();
-    const primaryWidth = shellOwnsPrimary ? shellPrimaryWidth || getMainDrawerWidth() || DEFAULT_WIDTH : getMainDrawerWidth() || DEFAULT_WIDTH;
+    let primaryWidth = shellOwnsPrimary ? shellPrimaryWidth || getMainDrawerWidth() || DEFAULT_WIDTH : getMainDrawerWidth() || DEFAULT_WIDTH;
     const secondaryOpen = isSecondarySidebarOpen();
-    const secondaryWidth = readSecondaryWidth2();
+    let secondaryWidth = readSecondaryWidth2();
+    const owned = getModel();
+    if (owned) {
+      const phone = isPhoneViewport();
+      if (phone || isPhoneWidthActive("primary"))
+        primaryWidth = owned.drawers.primary.width;
+      if (phone || isPhoneWidthActive("secondary"))
+        secondaryWidth = owned.drawers.secondary.width;
+    }
     return {
       tabs: getModel()?.organization ? entries.sort((a, b) => {
         const model = getModel();

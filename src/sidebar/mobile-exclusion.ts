@@ -17,6 +17,7 @@ import { dlog } from '../debug/log'
 import { findDrawerToggleButton } from './main-persist'
 import { isSecondarySidebarOpen, closeSecondarySidebar, getSecondaryWrapper, getSecondaryDrawer, getClosedTransformPx, SECONDARY_WIDTH_VAR } from './secondary'
 import { cancelWrapperAnimation } from './animation'
+import { getModelDrawerWidth, setPhoneWidthActive } from '../layout/desktop-widths'
 
 // Saved desktop value of --sidebar-ux-secondary-w.  On mobile, the CSS
 // variable is overwritten to match the (scaled) viewport width so the
@@ -54,6 +55,7 @@ function syncCssVarToDrawerWidth(): void {
     // Prefer measured offsetWidth (reflects the actual rendered size after
     // CSS host-aligned width resolves).  Fall back to un-scaled innerWidth
     // if the drawer isn't mounted yet.
+    setPhoneWidthActive('secondary', true)
     const drawer = getSecondaryDrawer()
     const measured = drawer?.offsetWidth ?? 0
     if (measured > 0) {
@@ -68,7 +70,16 @@ function syncCssVarToDrawerWidth(): void {
     // Desktop: restore the saved value so the drawer width and close
     // transform stay in sync.  If nothing was saved (e.g. extension
     // mounted directly on desktop), fall back to clearing the override.
-    if (_desktopCssVarValue !== null) {
+    // Desktop: restore the member's width. Dropping the var meant 420px (or
+    // the phone width), which the next save then kept (Round 2 M5).
+    // The model's width wins: the value captured at cross-down can be a
+    // phone width when the page loaded on a phone.
+    const modelWidth = getModelDrawerWidth('secondary')
+    setPhoneWidthActive('secondary', false)
+    if (modelWidth != null) {
+      el.style.setProperty(SECONDARY_WIDTH_VAR, `${modelWidth}px`)
+      _desktopCssVarValue = null
+    } else if (_desktopCssVarValue !== null) {
       el.style.setProperty(SECONDARY_WIDTH_VAR, `${_desktopCssVarValue}px`)
       _desktopCssVarValue = null
     } else {
@@ -290,6 +301,10 @@ export function startMobileExclusion(
   }
 
   _onMediaChange = (e: MediaQueryListEvent) => {
+    // Cross-up: put the desktop widths back BEFORE the settings transition
+    // below, whose host sync would otherwise observe the phone width still
+    // in the CSS var and save it as the drawer width (Round 2 M5).
+    if (!e.matches) _updateDrawerWidth()
     // Settings state uses this strict viewport transition to prevent Sides
     // from becoming active on mobile and to preserve the resolved mode on the
     // return to desktop.
