@@ -25404,7 +25404,11 @@ function installIntercept(_ctx, callbacks) {
     const target = e.target;
     if (!target)
       return;
-    if (!target.closest(SELECTOR_SEND_BTN))
+    const sendBtn = target.closest(SELECTOR_SEND_BTN);
+    if (!sendBtn)
+      return;
+    const pointer = typeof PointerEvent !== "undefined" && e instanceof PointerEvent ? e : null;
+    if (pointer && pointer.pointerType !== "touch" && pointer.pointerType !== "pen")
       return;
     const ta = document.querySelector(SELECTOR_TEXTAREA);
     if (!ta)
@@ -25429,12 +25433,34 @@ function installIntercept(_ctx, callbacks) {
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
+    if (pointer) {
+      try {
+        sendBtn.dispatchEvent(new PointerEvent("pointercancel", {
+          bubbles: true,
+          cancelable: false,
+          pointerId: pointer.pointerId,
+          pointerType: pointer.pointerType
+        }));
+      } catch {}
+      const swallowClick = (ev) => {
+        const t = ev.target;
+        if (!t?.closest(SELECTOR_SEND_BTN))
+          return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation();
+        document.removeEventListener("click", swallowClick, true);
+      };
+      document.addEventListener("click", swallowClick, true);
+      setTimeout(() => document.removeEventListener("click", swallowClick, true), 800);
+    }
     setSkipNextTextChange();
     setControlledValue(ta, "");
     hideSuggest();
     callbacks.onParsed(parsed, ta);
   };
   document.addEventListener("touchend", touchHandler, true);
+  document.addEventListener("pointerup", touchHandler, true);
   const inputHandler = (e) => {
     const target = e.target;
     if (!target || target.tagName !== "TEXTAREA")
@@ -25455,6 +25481,7 @@ function installIntercept(_ctx, callbacks) {
     document.removeEventListener("keydown", keydownHandler, true);
     document.removeEventListener("click", clickHandler, true);
     document.removeEventListener("touchend", touchHandler, true);
+    document.removeEventListener("pointerup", touchHandler, true);
     document.removeEventListener("input", inputHandler, true);
     document.removeEventListener("compositionstart", compositionStartHandler, true);
     document.removeEventListener("compositionend", compositionEndHandler, true);
