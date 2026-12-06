@@ -540,8 +540,26 @@ type SubscribableStore = {
 
 /** Current host value, or null when the host store is not reachable. */
 export function readHostCenterChatWithSidebar(): boolean | null {
-  const v = findHostStoreApi()?.getState?.()?.[CENTER_CHAT_KEY]
+  const state = findHostStoreApi()?.getState?.()
+  // R2-3c: before Lumiverse loads the account's settings the store holds its
+  // defaults, which are not the member's choice.
+  if (state?.fullSettingsLoaded === false) return null
+  const v = state?.[CENTER_CHAT_KEY]
   return typeof v === 'boolean' ? v : null
+}
+
+/** Call `onReady` once the host's real value can be read (polls, 15s cap). */
+export function whenHostCenterChatReady(onReady: (value: boolean) => void): () => void {
+  let cancelled = false
+  const started = Date.now()
+  const tick = () => {
+    if (cancelled) return
+    const v = readHostCenterChatWithSidebar()
+    if (v !== null) { onReady(v); return }
+    if (Date.now() - started < 15_000) timer = setTimeout(tick, 250)
+  }
+  let timer: ReturnType<typeof setTimeout> | null = setTimeout(tick, 250)
+  return () => { cancelled = true; if (timer) clearTimeout(timer) }
 }
 
 /**
@@ -573,8 +591,12 @@ export function subscribeHostCenterChatWithSidebar(onChange: (value: boolean) =>
   if (!api?.subscribe) return () => {}
   let last = readHostCenterChatWithSidebar()
   return api.subscribe((state) => {
+    // Settings still loading: the value is a default, not a member change.
+    if (state?.fullSettingsLoaded === false) return
     const v = state?.[CENTER_CHAT_KEY]
-    if (typeof v !== 'boolean' || v === last) return
+    if (typeof v !== 'boolean') return
+    if (last === null) { last = v; return }
+    if (v === last) return
     last = v
     onChange(v)
   })

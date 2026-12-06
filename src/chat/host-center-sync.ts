@@ -26,6 +26,12 @@ export interface HostCenterSyncDeps {
   now?(): number
   /** Run work after the current settings-apply pass (tests pass a sync runner). */
   defer?(fn: () => void): void
+  /**
+   * R2-3c: when readHost() is null at boot (the host has not loaded its
+   * settings yet), call `onReady` once it can read the real value. Returns a
+   * cancel function.
+   */
+  whenHostReady?(onReady: (value: boolean) => void): () => void
 }
 
 export interface HostCenterSync {
@@ -88,26 +94,37 @@ export function createHostCenterSync(deps: HostCenterSyncDeps): HostCenterSync {
   return {
     start() {
       const stop = deps.subscribeHost(onHostChange)
-      const s = deps.getSettings()
-      const host = deps.readHost()
-      if (s.chatReflow && host !== null) {
-        if (typeof s.hostCenterChatBeforeReflow !== 'boolean') {
-          // First boot with chatReflow on (or legacy settings): adopt now.
-          deps.setSettings({ hostCenterChatBeforeReflow: host })
-          writeHost(true)
-        } else if (!host) {
-          if (s.hostCenterChatBeforeReflow === false) {
-            // Host is at the value Canvas recorded (e.g. reverted on a
-            // Canvas disable): re-apply.
+      const reconcileAtBoot = (host: boolean) => {
+        const s = deps.getSettings()
+        if (s.chatReflow) {
+          if (typeof s.hostCenterChatBeforeReflow !== 'boolean') {
+            // First boot with chatReflow on (or legacy settings): adopt now.
+            deps.setSettings({ hostCenterChatBeforeReflow: host })
             writeHost(true)
-          } else {
-            // The host was ON under Canvas and has since been turned OFF
-            // outside Canvas: follow it, as a live host OFF would.
-            setFromHost({ chatReflowBeforeHostCenterOff: true, hostCenterChatBeforeReflow: null, chatReflow: false })
+          } else if (!host) {
+            if (s.hostCenterChatBeforeReflow === false) {
+              // Host is at the value Canvas recorded (e.g. reverted on a
+              // Canvas disable): re-apply.
+              writeHost(true)
+            } else {
+              // The host was ON under Canvas and has since been turned OFF
+              // outside Canvas: follow it, as a live host OFF would.
+              setFromHost({ chatReflowBeforeHostCenterOff: true, hostCenterChatBeforeReflow: null, chatReflow: false })
+            }
           }
+        } else if (host && typeof s.chatReflowBeforeHostCenterOff === 'boolean') {
+          // R2-3a: a host OFF turned Canvas off, and the host was turned back
+          // ON while no page was open. Do what a live host ON would do.
+          onHostChange(true)
         }
       }
-      return stop
+      const host = deps.readHost()
+      if (host !== null) {
+        reconcileAtBoot(host)
+        return stop
+      }
+      const cancelReady = deps.whenHostReady?.(reconcileAtBoot) ?? (() => {})
+      return () => { cancelReady(); stop() }
     },
 
     onCanvasChange(prev, next) {

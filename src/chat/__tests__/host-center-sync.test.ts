@@ -87,3 +87,38 @@ describe('echo and boot', () => {
     expect(h.s.chatReflow).toBe(false); expect(h.s.chatReflowBeforeHostCenterOff).toBe(true); expect(h.host).toBe(false)
   })
 })
+
+describe('changes made while no page was open', () => {
+  test('R2-3a: host turned back on while closed restores Canvas at boot', () => {
+    const h = harness({ host: true, chatReflow: false, reflowBefore: true }); h.sync.start()
+    expect(h.s.chatReflow).toBe(true); expect(h.s.chatReflowBeforeHostCenterOff).toBeNull()
+    expect(h.s.hostCenterChatBeforeReflow).toBe(true); expect(h.log.hostWrites).toEqual([])
+  })
+  test('R2-3a: Canvas was already off before the host off: only the record clears', () => {
+    const h = harness({ host: true, chatReflow: false, reflowBefore: false }); h.sync.start()
+    expect(h.s.chatReflow).toBe(false); expect(h.s.chatReflowBeforeHostCenterOff).toBeNull()
+  })
+  test('R2-3a: host still off at boot keeps Canvas off and the record', () => {
+    const h = harness({ host: false, chatReflow: false, reflowBefore: true }); h.sync.start()
+    expect(h.s.chatReflow).toBe(false); expect(h.s.chatReflowBeforeHostCenterOff).toBe(true)
+  })
+  test('R2-3c: boot waits for the host to load before reconciling', () => {
+    let ready: ((v: boolean) => void) | null = null
+    let settings: any = { ...DEFAULT_CANVAS_SETTINGS, chatReflow: true, hostCenterChatBeforeReflow: true }
+    const writes: boolean[] = []
+    const sync = createHostCenterSync({
+      readHost: () => null,
+      writeHost: (v) => { writes.push(v) },
+      subscribeHost: () => () => {},
+      getSettings: () => settings,
+      setSettings: (patch) => { settings = { ...settings, ...patch } },
+      defer: (fn) => fn(),
+      whenHostReady: (cb) => { ready = cb; return () => { ready = null } },
+    })
+    sync.start()
+    expect(settings.chatReflow).toBe(true)
+    expect(ready).not.toBeNull()
+    ready!(true)
+    expect(settings.chatReflow).toBe(true); expect(writes).toEqual([])
+  })
+})

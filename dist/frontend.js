@@ -4467,8 +4467,32 @@ function isHostDrawerSettingsWritable() {
   return _cachedSetSetting !== null;
 }
 function readHostCenterChatWithSidebar() {
-  const v = findHostStoreApi()?.getState?.()?.[CENTER_CHAT_KEY];
+  const state = findHostStoreApi()?.getState?.();
+  if (state?.fullSettingsLoaded === false)
+    return null;
+  const v = state?.[CENTER_CHAT_KEY];
   return typeof v === "boolean" ? v : null;
+}
+function whenHostCenterChatReady(onReady) {
+  let cancelled = false;
+  const started = Date.now();
+  const tick = () => {
+    if (cancelled)
+      return;
+    const v = readHostCenterChatWithSidebar();
+    if (v !== null) {
+      onReady(v);
+      return;
+    }
+    if (Date.now() - started < 15000)
+      timer = setTimeout(tick, 250);
+  };
+  let timer = setTimeout(tick, 250);
+  return () => {
+    cancelled = true;
+    if (timer)
+      clearTimeout(timer);
+  };
 }
 async function writeHostCenterChatWithSidebar(value) {
   if (callHostStoreAction("setSetting", CENTER_CHAT_KEY, value))
@@ -4493,8 +4517,16 @@ function subscribeHostCenterChatWithSidebar(onChange) {
     return () => {};
   let last = readHostCenterChatWithSidebar();
   return api.subscribe((state) => {
+    if (state?.fullSettingsLoaded === false)
+      return;
     const v = state?.[CENTER_CHAT_KEY];
-    if (typeof v !== "boolean" || v === last)
+    if (typeof v !== "boolean")
+      return;
+    if (last === null) {
+      last = v;
+      return;
+    }
+    if (v === last)
       return;
     last = v;
     onChange(v);
@@ -24724,21 +24756,33 @@ function createHostCenterSync(deps) {
   return {
     start() {
       const stop = deps.subscribeHost(onHostChange);
-      const s = deps.getSettings();
-      const host = deps.readHost();
-      if (s.chatReflow && host !== null) {
-        if (typeof s.hostCenterChatBeforeReflow !== "boolean") {
-          deps.setSettings({ hostCenterChatBeforeReflow: host });
-          writeHost(true);
-        } else if (!host) {
-          if (s.hostCenterChatBeforeReflow === false) {
+      const reconcileAtBoot = (host) => {
+        const s = deps.getSettings();
+        if (s.chatReflow) {
+          if (typeof s.hostCenterChatBeforeReflow !== "boolean") {
+            deps.setSettings({ hostCenterChatBeforeReflow: host });
             writeHost(true);
-          } else {
-            setFromHost({ chatReflowBeforeHostCenterOff: true, hostCenterChatBeforeReflow: null, chatReflow: false });
+          } else if (!host) {
+            if (s.hostCenterChatBeforeReflow === false) {
+              writeHost(true);
+            } else {
+              setFromHost({ chatReflowBeforeHostCenterOff: true, hostCenterChatBeforeReflow: null, chatReflow: false });
+            }
           }
+        } else if (host && typeof s.chatReflowBeforeHostCenterOff === "boolean") {
+          onHostChange(true);
         }
+      };
+      const host = deps.readHost();
+      if (host !== null) {
+        reconcileAtBoot(host);
+        return stop;
       }
-      return stop;
+      const cancelReady = deps.whenHostReady?.(reconcileAtBoot) ?? (() => {});
+      return () => {
+        cancelReady();
+        stop();
+      };
     },
     onCanvasChange(prev, next) {
       if (fromHost || prev === next)
@@ -26974,6 +27018,7 @@ function hostCenterSync() {
       writeHostCenterChatWithSidebar(v);
     },
     subscribeHost: subscribeHostCenterChatWithSidebar,
+    whenHostReady: whenHostCenterChatReady,
     getSettings,
     setSettings: (patch) => setSettings(patch)
   });

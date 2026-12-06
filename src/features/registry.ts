@@ -41,7 +41,7 @@ import { cancelAllWrapperAnimations } from '../sidebar/animation'
 import { installDebugEscapeHatch } from '../debug/fiber-scan'
 import { injectReflowStyles, startReflowObserver, updateChatReflow, clearChatMargins, clearWelcomeReflow } from '../chat/reflow'
 import { createHostCenterSync, type HostCenterSync } from '../chat/host-center-sync'
-import { readHostCenterChatWithSidebar, writeHostCenterChatWithSidebar, subscribeHostCenterChatWithSidebar } from '../dom/host-settings'
+import { readHostCenterChatWithSidebar, writeHostCenterChatWithSidebar, subscribeHostCenterChatWithSidebar, whenHostCenterChatReady } from '../dom/host-settings'
 import { registerCleanup } from '../sidebar/cleanup'
 import { getMainDrawer } from '../dom/lumiverse'
 import { injectStyles } from '../debug/styles'
@@ -168,6 +168,7 @@ function hostCenterSync(): HostCenterSync {
     readHost: readHostCenterChatWithSidebar,
     writeHost: (v) => { void writeHostCenterChatWithSidebar(v) },
     subscribeHost: subscribeHostCenterChatWithSidebar,
+    whenHostReady: whenHostCenterChatReady,
     getSettings,
     setSettings: (patch) => setSettings(patch),
   })
