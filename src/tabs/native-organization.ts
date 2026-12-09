@@ -20,9 +20,15 @@ export function adoptNativeOrganization(layout: unknown, host: HostPort): Legacy
   // the projection alone treated an untouched host layout (usually `[]`, since
   // Canvas only writes it on disable) as an outside edit on every boot, and
   // the re-import wiped main-drawer folders and dividers.
-  const known = typeof native?.canvasOrganizationProjection === 'string'
-    ? [native.canvasOrganizationProjection]
-    : [saved.nativeOrganizationProjection, saved.nativeOrganizationBaseline].filter((v): v is string => typeof v === 'string')
+  //
+  // The marker stays in the host until the next disable, so once a native
+  // edit was imported the native layout no longer matches it on any later
+  // boot. The saved baseline (the native layout this account last booted
+  // with) is therefore always known too: without it, every reload re-imported
+  // that one native edit and undid all Canvas folder edits made since.
+  const known = (typeof native?.canvasOrganizationProjection === 'string'
+    ? [native.canvasOrganizationProjection, saved.nativeOrganizationBaseline]
+    : [saved.nativeOrganizationProjection, saved.nativeOrganizationBaseline]).filter((v): v is string => typeof v === 'string')
   const changedOutside = known.length > 0 && !known.includes(fingerprint)
   if (changedOutside || !saved.organization) {
     model = reduce(model, { t: 'setOrganization', organization: raw.length || changedOutside ? importNativeOrganization(raw.length ? raw : (native?.tabOrder ?? []).map((tabId: string) => ({ type: 'tab', tabId })), model, id => host.findKey(id)) : normalizeOrganization(model) })

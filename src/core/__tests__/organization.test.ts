@@ -136,6 +136,18 @@ test('verified native edits replace only the active main organization', () => {
   expect(adopted.organization?.secondary).toEqual(saved.organization?.secondary)
   __setHostSetSettingForTest(null); clearHostSettingsCache()
 })
+test('an imported native edit is not imported again on the next boot', () => {
+  const native = [{ type: 'folder', id: 'edited', name: 'Edited', children: ['lorebook', 'regex'] }]
+  const saved = serializeModelToLayout(model(), resolve, 'test')
+  __setHostSetSettingForTest(() => {}, { layout: native, canvasOrganizationProjection: 'previous-projection' })
+  const first = adoptNativeOrganization(saved, nativeHost())
+  // The person then renames the folder in Canvas; the host marker is unchanged.
+  const renamed = { ...first, organization: { ...first.organization!, primary: first.organization!.primary.map(item => item.type === 'folder' ? { ...item, name: 'Mine' } : item) } }
+  const second = adoptNativeOrganization(renamed, nativeHost())
+  const folder = second.organization?.primary.find(item => item.type === 'folder')
+  expect(folder?.type === 'folder' && folder.name).toBe('Mine')
+  __setHostSetSettingForTest(null); clearHostSettingsCache()
+})
 test('removing all native containers is an edit even when native layout becomes empty', () => {
   const saved = serializeModelToLayout(model(), resolve, 'test')
   __setHostSetSettingForTest(() => {}, { layout: [], tabOrder: ['lorebook', 'regex', 'profile'], canvasOrganizationProjection: 'previous-projection' })
