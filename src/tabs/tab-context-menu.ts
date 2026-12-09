@@ -203,6 +203,9 @@ function createAssignmentContextMenu(): HTMLElement {
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.04);
     animation: contextMenuIn 120ms ease-out forwards;
     transform-origin: top left;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
     display: none;
   `
   return menu

@@ -359,7 +359,7 @@ function getBackendCtx() {
 function setBackendCtx(ctx) {
   _backendCtx = ctx;
 }
-var _backendCtx = null, CANVAS_VERSION = "2.2.1";
+var _backendCtx = null, CANVAS_VERSION = "";
 
 // src/debug/log.ts
 function setDebug(value) {
@@ -16273,6 +16273,9 @@ function createAssignmentContextMenu() {
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.04);
     animation: contextMenuIn 120ms ease-out forwards;
     transform-origin: top left;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
     display: none;
   `;
   return menu;
@@ -29772,6 +29775,11 @@ function startContextMenuListener() {
     return;
   const docCtxCapture = (e) => {
     const evt = e;
+    if (evt.target?.closest?.(".canvas-tab-context-menu")) {
+      evt.preventDefault();
+      evt.stopPropagation();
+      return;
+    }
     hideAssignmentMenu();
     const target = evt.target;
     const tabBtn = target?.closest?.("button[title]");
@@ -29821,7 +29829,13 @@ function startContextMenuListener() {
       return;
     hideAssignmentMenu();
   };
-  const docScroll = () => hideAssignmentMenu();
+  const docScroll = (e) => {
+    const t = e.target;
+    const menu = document.querySelector(".canvas-tab-context-menu");
+    if (menu && t && menu.contains(t))
+      return;
+    hideAssignmentMenu();
+  };
   const docKey = (e) => {
     if (e.key === "Escape")
       hideAssignmentMenu();
