@@ -26297,9 +26297,6 @@ function makeNewChatCommand() {
         return;
       }
       newChatButton.click();
-      await new Promise((resolve) => requestAnimationFrame(resolve));
-      await new Promise((resolve) => requestAnimationFrame(resolve));
-      ctx.toast("success", "New chat started");
     }
   };
 }
