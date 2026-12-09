@@ -424,7 +424,7 @@ spindle.onFrontendMessage(async (payload, rawUserId) => {
         spindle.log.warn(`[SidebarUX] Queued layout save failed: ${msg}`);
       }
       if (saveId > 0) {
-        reply({ type: "SAVE_LAYOUT_RESULT", saveId, result: { status: "error", reason: msg } });
+        reply({ type: "SAVE_LAYOUT_RESULT", saveId, sessionId, result: { status: "error", reason: msg } });
       }
     });
     saveQueues.set(userId, queued);

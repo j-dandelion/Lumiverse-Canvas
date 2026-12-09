@@ -11389,6 +11389,8 @@ function bindLayoutSaveResultBridge() {
   return ctx.onBackendMessage((payload) => {
     if (!payload || payload.type !== "SAVE_LAYOUT_RESULT")
       return;
+    if (typeof payload.sessionId === "string" && payload.sessionId !== SESSION_ID)
+      return;
     const saveId = typeof payload.saveId === "number" ? payload.saveId : 0;
     const result = payload.result;
     if (!_pendingSaves.has(saveId))

@@ -177,6 +177,10 @@ export function bindLayoutSaveResultBridge(): () => void {
   if (!ctx) return () => {}
   return ctx.onBackendMessage((payload: any) => {
     if (!payload || payload.type !== 'SAVE_LAYOUT_RESULT') return
+    // Replies go to every open page of the account, and each page counts its
+    // save ids from 1, so another page's result can carry one of our ids.
+    // Adopting its revision (or its conflict) would undo R2-5's protection.
+    if (typeof payload.sessionId === 'string' && payload.sessionId !== SESSION_ID) return
     const saveId = typeof payload.saveId === 'number' ? payload.saveId : 0
     const result = payload.result
     if (!_pendingSaves.has(saveId)) return
