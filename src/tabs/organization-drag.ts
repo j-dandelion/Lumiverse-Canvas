@@ -11,6 +11,7 @@ import { isDragAndDropDrawerTabsEnabled } from '../settings/state'
 import { getMainMirrorTabList } from '../sidebar/main-mirror-drawer'
 import { getSecondaryTabList } from '../sidebar/secondary'
 import { isMobileViewport } from '../sidebar/mobile-exclusion'
+import { isPointerResizeActive } from '../resize/handles'
 import { appendSecondaryTabNode, getSecondaryStartDock } from './secondary-start-dock'
 import {
   axisCoordinate,
@@ -534,8 +535,11 @@ export function installOrganizationDrag(): () => void {
   const down = (event: PointerEvent) => {
     if (!getModel()?.organization || !isDragAndDropDrawerTabsEnabled() || event.button !== 0 || activeDrag) return
     // M3: no tab dragging on a phone, as in tab-list-dnd. A touch hold there
-    // is a scroll or a long press, not the start of a drag.
-    if (isMobileViewport()) return
+    // is a scroll or a long press, not the start of a drag. Touch-first
+    // screens wider than a phone (tablets) follow the same rule as
+    // tab-list-dnd: otherwise a hold started a drag at 200ms and swallowed
+    // the long-press menu once any folder or divider existed.
+    if (isMobileViewport() || isPointerResizeActive()) return
     const source = resolveSource(event.target)
     if (!source) return
     const surfaces = getSurfaces()

@@ -16872,7 +16872,7 @@ function installOrganizationDrag() {
   const down = (event) => {
     if (!getModel()?.organization || !isDragAndDropDrawerTabsEnabled() || event.button !== 0 || activeDrag)
       return;
-    if (isMobileViewport())
+    if (isMobileViewport() || isPointerResizeActive())
       return;
     const source = resolveSource(event.target);
     if (!source)
@@ -16921,6 +16921,7 @@ var init_organization_drag = __esm(() => {
   init_main_mirror_drawer();
   init_secondary();
   init_mobile_exclusion();
+  init_handles();
   init_tab_list_dnd();
   init_organization_actions();
   flipTokens = new WeakMap;
