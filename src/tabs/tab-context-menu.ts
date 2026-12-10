@@ -14,6 +14,7 @@
 // menu item creation, positioning, and event handlers from the tab button
 // management logic.
 
+import { safeTopPx } from '../dom/safe-area'
 import { itemId, relocateOrganizationItem } from '../core/organization'
 import type { Side } from '../core/model'
 import { getTabSidebar } from '../tabs/assignment'
@@ -180,8 +181,11 @@ export function showAssignmentMenu(
     if (rect.right > window.innerWidth) {
       _contextMenu!.style.left = `${Math.max(8, window.innerWidth - rect.width - 8)}px`
     }
+    const minTop = safeTopPx() + 8
     if (rect.bottom > window.innerHeight) {
-      _contextMenu!.style.top = `${Math.max(8, window.innerHeight - rect.height - 8)}px`
+      _contextMenu!.style.top = `${Math.max(minTop, window.innerHeight - rect.height - 8)}px`
+    } else if (rect.top < minTop) {
+      _contextMenu!.style.top = `${minTop}px`
     }
   })
 }
@@ -294,10 +298,10 @@ export function showOrganizationMenu(x: number, y: number, clickedSide: Side, id
     const model = getModel(); if (!model) return
     void import('./organization-actions').then(m => m.commitOrganization(org => relocateOrganizationItem(org, id, side === 'primary' ? 'secondary' : 'primary'))).catch(error => { void import('./organization-actions').then(m => m.showOrganizationError(error)) })
   }))
-  _contextMenu.style.left = `${Math.max(8, x)}px`; _contextMenu.style.top = `${Math.max(8, y)}px`; _contextMenu.style.display = 'block'; _lastContextMenuTarget = originatingTarget ?? null
+  _contextMenu.style.left = `${Math.max(8, x)}px`; _contextMenu.style.top = `${Math.max(safeTopPx() + 8, y)}px`; _contextMenu.style.display = 'block'; _lastContextMenuTarget = originatingTarget ?? null
   const outside = (event: Event) => { if (_contextMenu?.contains(event.target as Node)) return; hideAssignmentMenu() }
   const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') hideAssignmentMenu() }
   document.addEventListener('pointerdown', outside, true); document.addEventListener('keydown', escape, true)
   _organizationDismiss = () => { document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', escape, true) }
-  requestAnimationFrame(() => { if (!_contextMenu) return; const rect = _contextMenu.getBoundingClientRect(); if (rect.right > window.innerWidth) _contextMenu.style.left = `${Math.max(8, window.innerWidth - rect.width - 8)}px`; if (rect.bottom > window.innerHeight) _contextMenu.style.top = `${Math.max(8, window.innerHeight - rect.height - 8)}px` })
+  requestAnimationFrame(() => { if (!_contextMenu) return; const rect = _contextMenu.getBoundingClientRect(); if (rect.right > window.innerWidth) _contextMenu.style.left = `${Math.max(8, window.innerWidth - rect.width - 8)}px`; if (rect.bottom > window.innerHeight) _contextMenu.style.top = `${Math.max(safeTopPx() + 8, window.innerHeight - rect.height - 8)}px` })
 }

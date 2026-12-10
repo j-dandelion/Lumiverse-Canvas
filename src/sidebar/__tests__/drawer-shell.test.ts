@@ -193,7 +193,7 @@ const { createDrawerShell, restyleShellSide, applyWrapperStripEdge, syncSpacerFo
 
 // ── S8 Drawer location: wrapper strip-edge reserve + spacer sync ──
 {
-  const TOP_EXPR = 'calc(env(safe-area-inset-top, 0px) + var(--sidebar-ux-strip-h, 56px))'
+  const TOP_EXPR = 'calc(var(--app-interactive-safe-top, env(safe-area-inset-top, 0px)) + var(--sidebar-ux-strip-h, 56px))'
   const BOTTOM_EXPR = 'calc(env(safe-area-inset-bottom, 0px) + var(--sidebar-ux-strip-h, 56px))'
 
   const top = createDrawerShell({
@@ -216,12 +216,12 @@ const { createDrawerShell, restyleShellSide, applyWrapperStripEdge, syncSpacerFo
   })
   assert(bottom.wrapper.style.bottom === BOTTOM_EXPR, 'stripEdge bottom: wrapper bottom reserves the strip')
   assert(
-    bottom.wrapper.style.top === 'env(safe-area-inset-top, 0px)',
+    bottom.wrapper.style.top === 'var(--app-interactive-safe-top, env(safe-area-inset-top, 0px))',
     'stripEdge bottom: wrapper top stays safe-area',
   )
 
   const sides = createDrawerShell({ owner: 'secondary', side: 'left', widthCssVar: '--w' })
-  assert(sides.wrapper.style.top === 'env(safe-area-inset-top, 0px)', 'sides: plain safe-area top')
+  assert(sides.wrapper.style.top === 'var(--app-interactive-safe-top, env(safe-area-inset-top, 0px))', 'sides: plain safe-area top')
   assert(sides.wrapper.style.bottom === 'env(safe-area-inset-bottom, 0px)', 'sides: plain safe-area bottom')
 
   // Runtime flip in place (drawer-location.restyleShellLocation path).
@@ -230,7 +230,7 @@ const { createDrawerShell, restyleShellSide, applyWrapperStripEdge, syncSpacerFo
   applyWrapperStripEdge(sides.wrapper as any, 'bottom')
   assert(sides.wrapper.style.bottom === BOTTOM_EXPR, 'applyWrapperStripEdge flips to bottom in place')
   applyWrapperStripEdge(sides.wrapper as any, null)
-  assert(sides.wrapper.style.top === 'env(safe-area-inset-top, 0px)', 'applyWrapperStripEdge null restores top')
+  assert(sides.wrapper.style.top === 'var(--app-interactive-safe-top, env(safe-area-inset-top, 0px))', 'applyWrapperStripEdge null restores top')
   assert(sides.wrapper.style.bottom === 'env(safe-area-inset-bottom, 0px)', 'applyWrapperStripEdge null restores bottom')
 
   // Spacer neutralization: 56px column placeholder on Sides, 0×0 horizontal.

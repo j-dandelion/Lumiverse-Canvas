@@ -193,7 +193,7 @@ const {
 
 const { HORIZONTAL_STRIP_CSS } = await import('../styles')
 
-const SAFE_TOP = 'env(safe-area-inset-top, 0px)'
+const SAFE_TOP = 'var(--app-interactive-safe-top, env(safe-area-inset-top, 0px))'
 const SAFE_BOTTOM = 'env(safe-area-inset-bottom, 0px)'
 const SAFE_LEFT = 'env(safe-area-inset-left, 0px)'
 const SAFE_RIGHT = 'env(safe-area-inset-right, 0px)'

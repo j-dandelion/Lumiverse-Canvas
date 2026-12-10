@@ -6,6 +6,7 @@
 // Open/close animation and lifecycle stay in the owning modules; this module
 // only builds chrome. Host/Lumiverse source is never modified.
 
+import { SAFE_TOP } from '../dom/safe-area'
 import { clampSidebarWidth } from '../dom/clamp'
 import {
   injectDrawerTabStyles,
@@ -109,7 +110,7 @@ export function applyWrapperStripEdge(
   edge: StripEdge | null,
 ): void {
   if (!wrapper) return
-  const safeTop = 'env(safe-area-inset-top, 0px)'
+  const safeTop = SAFE_TOP
   const safeBottom = 'env(safe-area-inset-bottom, 0px)'
   const strip = 'var(--sidebar-ux-strip-h, 56px)'
   const top = edge === 'top' ? `calc(${safeTop} + ${strip})` : safeTop
@@ -235,7 +236,7 @@ export function createDrawerShell(options: DrawerShellOptions): DrawerShell {
 
   wrapper.style.cssText = `
     position: fixed;
-    top: env(safe-area-inset-top, 0px); bottom: env(safe-area-inset-bottom, 0px);
+    top: ${SAFE_TOP}; bottom: env(safe-area-inset-bottom, 0px);
     z-index: 9990;
     display: flex;
     align-items: stretch;

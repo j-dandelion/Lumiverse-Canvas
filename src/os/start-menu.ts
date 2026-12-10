@@ -44,6 +44,7 @@
  * start-menu-motion.ts for the coordinate contract).
  */
 
+import { safeTopPx } from '../dom/safe-area'
 import { organizationFor } from '../core/organization'
 import { folderIconSvg } from '../tabs/folder-icons'
 import type { Side } from '../core/model'
@@ -787,11 +788,13 @@ export function openStartMenu(side: Side, button: HTMLElement): void {
     const renderedLeft = Math.max(8, Math.min(preferredLeft, window.innerWidth - mRect.width - 8))
     // Sides, strip-top button → as high as possible; Sides, dock button → as
     // low as possible. Non-Sides keeps the up/down open-direction clamp.
+    // Never under the desktop app's title bar (or a phone's notch).
+    const minTop = safeTopPx() + 8
     const renderedTop = inSides
       ? (isStartAtStripTop()
-        ? 8
-        : Math.max(8, window.innerHeight - mRect.height - 8))
-      : Math.max(8, Math.min(
+        ? minTop
+        : Math.max(minTop, window.innerHeight - mRect.height - 8))
+      : Math.max(minTop, Math.min(
         openUpward ? rect.top - mRect.height - 8 : rect.bottom + 8,
         window.innerHeight - mRect.height - 8,
       ))

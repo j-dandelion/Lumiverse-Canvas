@@ -1865,6 +1865,19 @@ var init_panel_motion = __esm(() => {
   ensureAnchorTracking();
 });
 
+// src/dom/safe-area.ts
+function safeTopPx() {
+  if (typeof document === "undefined" || !document.body)
+    return 0;
+  const probe = document.createElement("div");
+  probe.style.cssText = `position:fixed;top:0;left:0;width:0;height:${SAFE_TOP};visibility:hidden;pointer-events:none`;
+  document.body.appendChild(probe);
+  const h = probe.getBoundingClientRect().height;
+  probe.remove();
+  return Number.isFinite(h) && h > 0 ? h : 0;
+}
+var SAFE_TOP = "var(--app-interactive-safe-top, env(safe-area-inset-top, 0px))";
+
 // src/sidebar/styles.ts
 function injectHorizontalStripStyles() {
   injectStyles("sidebar-ux-location-horizontal", HORIZONTAL_STRIP_CSS);
@@ -2900,7 +2913,7 @@ function closedTransformPx(side, widthPx) {
 function applyWrapperStripEdge(wrapper, edge) {
   if (!wrapper)
     return;
-  const safeTop = "env(safe-area-inset-top, 0px)";
+  const safeTop = SAFE_TOP;
   const safeBottom = "env(safe-area-inset-bottom, 0px)";
   const strip = "var(--sidebar-ux-strip-h, 56px)";
   const top = edge === "top" ? `calc(${safeTop} + ${strip})` : safeTop;
@@ -2970,7 +2983,7 @@ function createDrawerShell(options) {
   const initWrapperTransform = initialOpen ? "translateX(0)" : `translateX(${closedTransformPx(side, initWidth)}px)`;
   wrapper.style.cssText = `
     position: fixed;
-    top: env(safe-area-inset-top, 0px); bottom: env(safe-area-inset-bottom, 0px);
+    top: ${SAFE_TOP}; bottom: env(safe-area-inset-bottom, 0px);
     z-index: 9990;
     display: flex;
     align-items: stretch;
@@ -4161,7 +4174,7 @@ function destroyPinChrome() {
   clearSplitVar();
   sweepStrayPinHosts();
 }
-var TAB_LIST_PINNED_CLASS = "sidebar-ux-tab-list--pinned", TAB_LIST_PIN_HOST_CLASS = "sidebar-ux-tab-list-pin-host", PIN_OWNER_SECONDARY2 = "secondary", PIN_OWNER_MAIN2 = "main", TAB_LIST_SPACER_CLASS = "sidebar-ux-tab-list-spacer", STRIP_AXIS_ATTR = "data-strip-axis", STRIP_EDGE_ATTR = "data-strip-edge", STRIP_AXIS_HORIZONTAL = "horizontal", STRIP_AXIS_VERTICAL = "vertical", PIN_Z_INDEX = "10000", PIN_Z_INDEX_SECONDARY = "10001", SAFE_TOP = "env(safe-area-inset-top, 0px)", SAFE_BOTTOM = "env(safe-area-inset-bottom, 0px)", SAFE_LEFT = "env(safe-area-inset-left, 0px)", SAFE_RIGHT = "env(safe-area-inset-right, 0px)", INNER_BORDER = "1px solid var(--lumiverse-primary-020)", CHAT_FACING_BORDER = "1px solid var(--lumiverse-primary-020)", SPLIT_VAR = "--sidebar-ux-hsplit", SPLIT_HANDLE_CLASS = "sidebar-ux-hsplit-handle", SPLIT_HANDLE_NEAR_CLASS = "sidebar-ux-hsplit-handle--near", SPLIT_REVEAL_RADIUS_PX = 100, SPLIT_MIN_SIDE_PX = 64, _pinHost = null, _pinSpacer = null, _restoreParent = null, _restoreNext = null, _splitHandle = null, _splitDragging = false, _splitDragCancel = null, _splitDragFinish = null, _splitProximityCleanup = null, _mainPinHost = null;
+var TAB_LIST_PINNED_CLASS = "sidebar-ux-tab-list--pinned", TAB_LIST_PIN_HOST_CLASS = "sidebar-ux-tab-list-pin-host", PIN_OWNER_SECONDARY2 = "secondary", PIN_OWNER_MAIN2 = "main", TAB_LIST_SPACER_CLASS = "sidebar-ux-tab-list-spacer", STRIP_AXIS_ATTR = "data-strip-axis", STRIP_EDGE_ATTR = "data-strip-edge", STRIP_AXIS_HORIZONTAL = "horizontal", STRIP_AXIS_VERTICAL = "vertical", PIN_Z_INDEX = "10000", PIN_Z_INDEX_SECONDARY = "10001", SAFE_BOTTOM = "env(safe-area-inset-bottom, 0px)", SAFE_LEFT = "env(safe-area-inset-left, 0px)", SAFE_RIGHT = "env(safe-area-inset-right, 0px)", INNER_BORDER = "1px solid var(--lumiverse-primary-020)", CHAT_FACING_BORDER = "1px solid var(--lumiverse-primary-020)", SPLIT_VAR = "--sidebar-ux-hsplit", SPLIT_HANDLE_CLASS = "sidebar-ux-hsplit-handle", SPLIT_HANDLE_NEAR_CLASS = "sidebar-ux-hsplit-handle--near", SPLIT_REVEAL_RADIUS_PX = 100, SPLIT_MIN_SIDE_PX = 64, _pinHost = null, _pinSpacer = null, _restoreParent = null, _restoreNext = null, _splitHandle = null, _splitDragging = false, _splitDragCancel = null, _splitDragFinish = null, _splitProximityCleanup = null, _mainPinHost = null;
 var init_tab_position = __esm(() => {
   init_store();
   init_state();
@@ -8013,7 +8026,8 @@ function openStartMenu(side, button) {
     const inSides = isStartAtStripTop() || isVerticalSidesStrip(button);
     const preferredLeft = inSides ? screenSide === "right" ? rect.left - mRect.width - 8 : rect.right + 8 : rect.left;
     const renderedLeft = Math.max(8, Math.min(preferredLeft, window.innerWidth - mRect.width - 8));
-    const renderedTop = inSides ? isStartAtStripTop() ? 8 : Math.max(8, window.innerHeight - mRect.height - 8) : Math.max(8, Math.min(openUpward ? rect.top - mRect.height - 8 : rect.bottom + 8, window.innerHeight - mRect.height - 8));
+    const minTop = safeTopPx() + 8;
+    const renderedTop = inSides ? isStartAtStripTop() ? minTop : Math.max(minTop, window.innerHeight - mRect.height - 8) : Math.max(minTop, Math.min(openUpward ? rect.top - mRect.height - 8 : rect.bottom + 8, window.innerHeight - mRect.height - 8));
     menu.style.left = `${renderedLeft / uiScale}px`;
     menu.style.top = `${renderedTop / uiScale}px`;
     const placedRect = menu.getBoundingClientRect();
@@ -16253,8 +16267,11 @@ function showAssignmentMenu(x, y, tabId, tabTitle, originatingTarget) {
     if (rect.right > window.innerWidth) {
       _contextMenu.style.left = `${Math.max(8, window.innerWidth - rect.width - 8)}px`;
     }
+    const minTop = safeTopPx() + 8;
     if (rect.bottom > window.innerHeight) {
-      _contextMenu.style.top = `${Math.max(8, window.innerHeight - rect.height - 8)}px`;
+      _contextMenu.style.top = `${Math.max(minTop, window.innerHeight - rect.height - 8)}px`;
+    } else if (rect.top < minTop) {
+      _contextMenu.style.top = `${minTop}px`;
     }
   });
 }
@@ -16358,7 +16375,7 @@ function showOrganizationMenu(x, y, clickedSide, id, originatingTarget) {
       });
     }));
   _contextMenu.style.left = `${Math.max(8, x)}px`;
-  _contextMenu.style.top = `${Math.max(8, y)}px`;
+  _contextMenu.style.top = `${Math.max(safeTopPx() + 8, y)}px`;
   _contextMenu.style.display = "block";
   _lastContextMenuTarget = originatingTarget ?? null;
   const outside = (event) => {
@@ -16383,7 +16400,7 @@ function showOrganizationMenu(x, y, clickedSide, id, originatingTarget) {
     if (rect.right > window.innerWidth)
       _contextMenu.style.left = `${Math.max(8, window.innerWidth - rect.width - 8)}px`;
     if (rect.bottom > window.innerHeight)
-      _contextMenu.style.top = `${Math.max(8, window.innerHeight - rect.height - 8)}px`;
+      _contextMenu.style.top = `${Math.max(safeTopPx() + 8, window.innerHeight - rect.height - 8)}px`;
   });
 }
 var _showAssignmentMenuOverride = null, _contextMenu = null, _organizationDismiss = null, _lastContextMenuTarget = null;
