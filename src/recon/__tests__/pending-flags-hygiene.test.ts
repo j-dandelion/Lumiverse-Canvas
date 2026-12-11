@@ -26,7 +26,7 @@
 import { mock } from 'bun:test'
 
 mock.module('../../features/registry', () => ({ FEATURES: [] }))
-mock.module('../../debug/log', () => ({ dlog: () => {}, dwarn: () => {}, setDebug: () => {} }))
+mock.module('../../debug/log', () => ({ dlog: () => {}, dwarn: () => {}, setDebug: () => {}, isDebug: () => false }))
 mock.module('../../layout/snapshot', () => ({
   hasDetachedTabs: (l: any) => Array.isArray(l?.detachedTabs) && l.detachedTabs.length > 0,
   seedDualLayoutFromLive: () => {},

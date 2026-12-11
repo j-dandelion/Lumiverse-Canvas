@@ -349,7 +349,12 @@ function injectSuggestStyles(): void {
     #${SUGGEST_ID} {
       position: fixed;
       z-index: 10005; /* above Lumiverse modals (10001-10003) and toast (10004) */
-      background: var(--lumiverse-bg-elevated);
+      /* Theme surfaces are translucent (e.g. hsla(..., 0.9)); stack them over
+         an opaque base so chat text never shows through the entries. */
+      background:
+        linear-gradient(var(--lumiverse-bg-elevated), var(--lumiverse-bg-elevated)),
+        linear-gradient(var(--lumiverse-bg-deep, transparent), var(--lumiverse-bg-deep, transparent)),
+        Canvas;
       border: 1px solid var(--lumiverse-border);
       border-radius: var(--lumiverse-radius-md);
       padding: 6px;

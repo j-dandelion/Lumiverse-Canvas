@@ -53,6 +53,7 @@ import type { LayoutModel, TabKey, Side } from '../../core/model'
 let _mobile = false
 let _secondaryOpen = false
 const calls: string[] = []
+let _handoffButton: any = null
 
 mock.module('../../sidebar/secondary', () => ({
   isSecondarySidebarOpen: () => _secondaryOpen,
@@ -102,6 +103,24 @@ mock.module('../../sidebar/main-tab-pin', () => ({
   reconcileMainTabListPin: () => {},
 }))
 
+// The main-move handoff must route through host-navigation (foldered host
+// anchors can be aria-hidden and have no click handler) and then re-park any
+// host panelContent React remounted during placement.
+mock.module('../../tabs/buttons', () => ({
+  findMainTabButton: (id: string) => { calls.push(`findMainTabButton:${id}`); return _handoffButton },
+}))
+mock.module('../../tabs/host-navigation', () => ({
+  navigateHostTab: (id: string, btn: any) => {
+    calls.push(`navigateHostTab:${id}:aria-hidden=${btn?.getAttribute('aria-hidden')}`)
+    return true
+  },
+}))
+mock.module('../../sidebar/main-mirror-drawer', () => ({
+  onMainMirrorTabActivated: (title?: string, opts?: { open?: boolean; diagnosticTag?: string }) => {
+    calls.push(`onMainMirrorTabActivated:${title ?? 'none'}:open=${opts?.open}:tag=${opts?.diagnosticTag ?? 'none'}`)
+  },
+}))
+
 // No tracked secondary active → no neighbor handoff on moves out.
 mock.module('../../tabs/active-tab', () => ({
   ...actualActiveTab,
@@ -122,7 +141,7 @@ mock.module('../../settings/state', () => ({
 }))
 
 // ── Module under test (dynamic import AFTER mock.module calls) ──
-const { bootstrap, shutdown, flush, getModel, placementFirstMoveByLiveId } =
+const { bootstrap, shutdown, flush, getModel, dispatch, placementFirstMoveByLiveId, applyMainMirrorMoveChrome } =
   await import('../../recon/dispatch')
 const { FakeHost } = await import('../../host/fake/implementation')
 const { createEmptyModel, builtinKey, extensionKey } =
@@ -169,6 +188,42 @@ function freshHost(secondary: boolean) {
     makeLiveTab(PROFILE, 'h:profile', 'primary', { activeInPrimary: true }),
     makeLiveTab(A, 'h:a', secondary ? 'secondary' : 'primary'),
   ])
+}
+
+// ============================================================================
+// M0 — moving a primary tab reasserts and re-parks the selected primary
+// ============================================================================
+async function testPrimaryMoveReassertReparksPanel() {
+  calls.length = 0
+  _handoffButton = {
+    isConnected: true,
+    getAttribute: (name: string) => ({
+      'aria-hidden': 'true',
+      title: 'Profile',
+    } as Record<string, string>)[name] ?? null,
+    click: () => { calls.push('rawHostButtonClick') },
+  }
+  const host = freshHost(false)
+  shutdown()
+  bootstrap(freshModel(), host)
+  await flush()
+
+  // Keep PROFILE selected while A moves out of the main drawer.
+  await dispatch({ t: 'move', key: A, to: 'secondary', index: 0, activateDest: false })
+  await flush()
+  calls.length = 0
+  await applyMainMirrorMoveChrome({ neighborBtn: null, reassertId: null }, 'h:a')
+
+  const navigateIndex = calls.indexOf('navigateHostTab:h:profile:aria-hidden=true')
+  const parkIndex = calls.findIndex((call) =>
+    call.startsWith('onMainMirrorTabActivated:Profile:open=false:tag=move:h:a->h:profile:'),
+  )
+  assert(navigateIndex >= 0, 'M0a: hidden/foldered host button is activated through host-navigation')
+  assert(!calls.includes('rawHostButtonClick'), 'M0b: helper does not click an aria-hidden host anchor directly')
+  assert(parkIndex > navigateIndex, 'M0c: main mirror re-parks content after host activation without opening')
+
+  shutdown()
+  _handoffButton = null
 }
 
 // ============================================================================
@@ -266,6 +321,7 @@ async function testMobileMoveToPrimaryOpensNothing() {
 // ============================================================================
 // Run all tests
 // ============================================================================
+await testPrimaryMoveReassertReparksPanel()
 await testMobileMoveToSecondaryDoesNotOpen()
 await testDesktopMoveToSecondaryStillOpens()
 await testMobileMoveToAlreadyOpenSecondary()

@@ -455,6 +455,20 @@ describe('mode tiles', () => {
     expect(tiles.children[0].getAttribute('aria-checked')).toBe('true')
   })
 
+  test('Taskbar picked while on Bottom is kept when returning to Sides', async () => {
+    const root = mountPanel()
+    const group = layoutGroup(root)
+    const tiles = modeTiles(root)
+    group.children[2].click() // Bottom (Taskbar forced on, tile shows selected)
+    tiles.children[1].click() // deliberate Taskbar pick
+    await flushSelectMode()
+    group.children[0].click() // Sides
+    const s = getSettings()
+    expect(s.drawerLocation).toBe('sides')
+    expect(s.taskbarMode).toBe(true)
+    expect(s.moveControlsToOuterEdge).toBe(true)
+  })
+
   test('Vanilla from a Top layout auto-returns to Sides', () => {
     const root = mountPanel()
     const group = layoutGroup(root)

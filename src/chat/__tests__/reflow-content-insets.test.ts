@@ -61,7 +61,7 @@ class StubElement {
 // ── Mock all reflow module dependencies ──
 
 // State shared between mocks
-const state = { mainOpen: false, mainSide: 'right' as 'left' | 'right', secondaryOpen: false, secondaryTabList: false, taskbarMode: false, mobile: false, dockLeft: 0, dockRight: 0, mirrorActive: false, canvasMainOpen: false, mainPinActive: false, horizontal: false }
+const state = { mainOpen: false, mainSide: 'right' as 'left' | 'right', secondaryOpen: false, secondaryTabList: false, taskbarMode: false, mobile: false, dockLeft: 0, dockRight: 0, mirrorActive: false, canvasMainOpen: false, mainPinActive: false, horizontal: false, secondaryTabs: true }
 
 mock.module('../../sidebar/mobile-exclusion', () => ({
   isMobileViewport: () => state.mobile,
@@ -75,6 +75,10 @@ mock.module('../../store', () => ({
   getStoreSnapshot: () => null,
   getDrawerTabs: () => [],
   getHostStoreTabs: () => [],
+}))
+
+mock.module('../../tabs/assignment', () => ({
+  hasSecondaryAssignedTabs: () => state.secondaryTabs,
 }))
 
 mock.module('../../sidebar/main-mirror-drawer', () => ({
@@ -149,6 +153,7 @@ function reset() {
   state.canvasMainOpen = false
   state.mainPinActive = false
   state.horizontal = false
+  state.secondaryTabs = true
   _appElStyle = {}
 }
 
@@ -361,6 +366,17 @@ state.mainPinActive = true
 state.horizontal = true
 assertEqual(computeContentLaneInsets().left, 0, 'horizontal: left = 0 (no L/R strip reserve)')
 assertEqual(computeContentLaneInsets().right, 0, 'horizontal: right = 0 (no L/R strip reserve)')
+
+// ── Empty second drawer: its tab list is mounted but it has no tabs, so the
+// strip is never pinned and must not reserve a phantom 56px gutter. ──
+reset()
+state.mainOpen = false
+state.mainSide = 'right'
+state.taskbarMode = true
+state.secondaryTabList = true
+state.secondaryTabs = false
+state.secondaryOpen = false
+assertEqual(computeContentLaneInsets().left, 0, 'empty secondary (mounted list, no tabs): left = 0')
 
 // ── Summary ──
 if (failed > 0) { console.error(`FAILED: ${failed}`); process.exitCode = 1 }

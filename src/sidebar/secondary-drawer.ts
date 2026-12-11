@@ -6,6 +6,7 @@
 // preserve their persistent root; built-in tabs (Characters, History) use
 // the display-toggle path directly.
 
+import { isDebug } from '../debug/log'
 import { drawerObserver, keyForTabShape, type ObservedTab } from './drawer-observer'
 import {
   showSecondaryTab as showSecondaryTabDisplay,
@@ -13,6 +14,7 @@ import {
   removeSecondaryTabButton,
   findMainTabButton,
   hideMainTabButton,
+  logTabButtonCensus,
   showMainTabButton,
   clearSecondaryTabButtonActive,
   updateDrawerTabVisibility,
@@ -510,7 +512,7 @@ async function mountExtensionRootFromMain(
     if (!before.open) {
       const toggle = findMainDrawerToggle()
       if (toggle) toggle.click()
-      else targetButton.click()
+      else { const { navigateHostTab } = await import('../tabs/host-navigation'); navigateHostTab(resolvedId, targetButton) }
       await nextFrame()
     }
     const afterOpen = readHostMainDrawerState()
@@ -532,7 +534,8 @@ async function mountExtensionRootFromMain(
           handoffId,
           wasTargetHidden,
         }))
-        handoffButton.click()
+        const { navigateHostTab } = await import('../tabs/host-navigation')
+        navigateHostTab(handoffId, handoffButton)
         await nextFrame()
       } else {
         dwarn('[SecondaryDrawer] rootless selected extension has no main-tab handoff', {
@@ -553,7 +556,8 @@ async function mountExtensionRootFromMain(
       }))
       if (liveTargetButton) {
         if (liveTargetButton.style.display === 'none') liveTargetButton.style.display = ''
-        liveTargetButton.click()
+        const { navigateHostTab } = await import('../tabs/host-navigation')
+        navigateHostTab(resolvedId, liveTargetButton)
       }
     }
     dlog('[SecondaryDrawer] host state after selecting extension', JSON.stringify(readHostMainDrawerState()))
@@ -1130,6 +1134,7 @@ export async function assignToSecondary(
   } else {
     await assignBuiltInTabToSecondary(ctx)
   }
+  scheduleTabCensus(`assign:${tab.tabId}`)
 }
 
 /**
@@ -1366,6 +1371,14 @@ export async function unassignFromSecondary(tabId: string): Promise<void> {
     updateDrawerTabVisibility()
   }
   // Persist via the owned model; no-op persistLayout was retired.
+  scheduleTabCensus(`unassign:${tabId}`)
+}
+
+function scheduleTabCensus(tag: string): void {
+  logTabButtonCensus(tag, { always: true })
+  if (!isDebug() || typeof window === 'undefined') return
+  // Host React can insert a second button after the location write settles.
+  window.setTimeout(() => logTabButtonCensus(`${tag}:300ms`, { always: true }), 300)
 }
 
 /**

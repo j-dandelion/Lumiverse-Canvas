@@ -124,6 +124,31 @@ function frame(): Promise<void> {
   })
 }
 
+/**
+ * Round 1 #5: the tab strips can still be re-laying out (label mode, button
+ * widths) a few frames after the content settles. Wait until their geometry
+ * is unchanged for three frames, capped so a strip that keeps animating
+ * cannot hold the guard.
+ */
+async function stripLayoutStable(capMs = 400): Promise<void> {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return
+  const snapshot = () => Array.from(document.querySelectorAll<HTMLElement>(
+    '.sidebar-ux-tab-list-pin-host, .sidebar-ux-main-tab-mirror-btn',
+  )).map((el) => {
+    const r = el.getBoundingClientRect()
+    return `${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)},${Math.round(r.height)}`
+  }).join(';')
+  const started = Date.now()
+  let last = snapshot()
+  let stableFrames = 0
+  while (stableFrames < 3 && Date.now() - started < capMs) {
+    await frame()
+    const next = snapshot()
+    stableFrames = next === last ? stableFrames + 1 : 0
+    last = next
+  }
+}
+
 /** Called after synchronous feature.apply; callers may await full visual completion. */
 export function finishModeReveal(): Promise<void> {
   const session = _session
@@ -162,6 +187,8 @@ export function finishModeReveal(): Promise<void> {
         // Allow scheduled mirror renders and React DOM commits to land under
         // the guard. No fixed delay based on tab count or guessed load time.
         await Promise.race([frame().then(frame), session.ended])
+        if (_session !== session) return
+        await Promise.race([stripLayoutStable(), session.ended])
         if (_session !== session) return
         if (revision !== session.revision || session.work.size > 0) continue
         release(session, true)

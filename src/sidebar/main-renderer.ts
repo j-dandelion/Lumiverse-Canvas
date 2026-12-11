@@ -27,6 +27,8 @@
 // bottom-pinned host chrome (Q5): docked in the list's bottom section,
 // click forwards to the host Settings button, never a Canvas tab.
 
+import { navigateHostTab } from '../tabs/host-navigation'
+import { bindHostDrawerTabWarmup, preloadHostDrawerTab } from '../tabs/host-preload'
 import type { TabKey } from '../core/model'
 import {
   parseBuiltinKey,
@@ -50,6 +52,7 @@ import {
   findMainTabButton,
   isSettingsButton,
   deriveShortName,
+  logTabButtonCensus,
 } from '../tabs/buttons'
 import { dlog, dwarn } from '../debug/log'
 import { START_STRIP_TOP_DIVIDER_CLASS } from './styles'
@@ -63,6 +66,17 @@ export const MAIN_MIRROR_LIST_CLASS = 'sidebar-ux-main-tab-list-mirror'
 
 /** Mirror button class (also carries data-tab-id for shared pin-host CSS). */
 export const MAIN_MIRROR_BTN_CLASS = 'sidebar-ux-main-tab-mirror-btn'
+
+/** A parked secondary button must not survive next to its mirror. Folder
+ *  and divider nodes have no data-tab-id, so the organization marker still
+ *  protects them. Folder-member mirrors keep the mirror class. */
+export function shouldSweepMainStripChild(el: HTMLElement, startAtStripTop: boolean): boolean {
+  if (el.classList.contains(MAIN_MIRROR_BTN_CLASS)) return false
+  if (el.tagName === 'BUTTON' && el.getAttribute('data-tab-id')) return true
+  if (el.getAttribute('data-canvas-organization') != null) return false
+  if (el.getAttribute('data-canvas-os-start') !== null && startAtStripTop) return false
+  return true
+}
 
 /**
  * Scrollable upper section of the main-mirror strip (built-in + extension tabs).
@@ -400,6 +414,8 @@ function ensureMirrorButton(
     // Canvas-owned context menu (host Lumiverse menu only fires on host
     // React buttons — mirror strip is outside the host sidebar).
     mirror.addEventListener('contextmenu', onMirrorContextMenu)
+    // Host pointer-intent warmup. data-tab-id is stamped after create.
+    bindHostDrawerTabWarmup(mirror)
     container.insertBefore(mirror, insertBefore)
   } else if (mirror.parentElement !== container || mirror !== insertBefore) {
     container.insertBefore(mirror, insertBefore)
@@ -500,7 +516,7 @@ export function renderMainMirrorTabs(): void {
     list.querySelectorAll(`button.${MAIN_MIRROR_BTN_CLASS}`),
   ) as HTMLElement[]) {
     const key = btn.getAttribute('data-mirror-key') || ''
-    if (!wantedKeys.has(key) && key !== SETTINGS_MIRROR_KEY) {
+    if (!wantedKeys.has(key) && key !== SETTINGS_MIRROR_KEY && btn.getAttribute('data-canvas-organization') == null) {
       btn.remove()
     }
   }
@@ -512,12 +528,11 @@ export function renderMainMirrorTabs(): void {
   // pinned-position invariant (LUMI-14).
   for (const child of Array.from(mainSection.children)) {
     const el = child as HTMLElement
-    if (
-      !el.classList.contains(MAIN_MIRROR_BTN_CLASS) &&
-      !(el.getAttribute?.('data-canvas-os-start') !== null && isStartAtStripTopGate())
-    ) {
-      mainSection.removeChild(el)
-    }
+    if (shouldSweepMainStripChild(el, isStartAtStripTopGate())) mainSection.removeChild(el)
+  }
+  // Nested leftovers (a parked secondary button is normally a direct child).
+  for (const el of Array.from(mainSection.querySelectorAll('button[data-tab-id]')) as HTMLElement[]) {
+    if (shouldSweepMainStripChild(el, isStartAtStripTopGate()) && el.parentElement) el.remove()
   }
 
   // Settings: pinned to strip bottom with separator (host .sidebarBottom).
@@ -567,6 +582,8 @@ export function renderMainMirrorTabs(): void {
       ''
     if (title) setCanvasMainTitle(title)
   }
+
+  logTabButtonCensus('render')
 
   dlog('[main-renderer] render tabs', {
     order: Array.from(
@@ -642,6 +659,12 @@ function onMirrorClick(ev: Event): void {
     return
   }
 
+  // Before the OS early-return and before navigateHostTab. A pointerdown on
+  // this mirror already warmed; this covers keyboard activation and the
+  // async OS toggle, which does not reach navigateHostTab in this turn.
+  const warmId = twin.liveId ?? mirror.getAttribute('data-tab-id') ?? ''
+  if (warmId) preloadHostDrawerTab(warmId, twin.btn)
+
   // OS mode (D4, spec §4.3): every regular strip click is the window-state
   // toggle through the one action — the MODEL displayed predicate decides
   // minimize (this window displayed) vs open/restore (minimized or closed;
@@ -683,7 +706,7 @@ function onMirrorClick(ev: Event): void {
   // source on its commit render).
   if (twin.btn && twin.btn.isConnected) {
     try {
-      twin.btn.click()
+      navigateHostTab(twin.liveId ?? mirror.getAttribute('data-tab-id') ?? '', twin.btn)
     } catch {
       /* host may throw during teardown */
     }

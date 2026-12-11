@@ -45,7 +45,7 @@
 import { mock } from 'bun:test'
 
 mock.module('../../features/registry', () => ({ FEATURES: [] }))
-mock.module('../../debug/log', () => ({ dlog: () => {}, dwarn: () => {}, setDebug: () => {} }))
+mock.module('../../debug/log', () => ({ dlog: () => {}, dwarn: () => {}, setDebug: () => {}, isDebug: () => false }))
 mock.module('../../layout/snapshot', () => ({
   hasDetachedTabs: (l: any) => Array.isArray(l?.detachedTabs) && l.detachedTabs.length > 0,
   seedDualLayoutFromLive: () => {},
@@ -171,6 +171,9 @@ setOsSingleLayoutSlot({ marker: 'stored-os-single' })
 {
   shutdown()
   writes.length = 0
+  // A's non-OS write kept the in-memory single slot in step with disk
+  // (R2-1), so seed the stored copy again for this control.
+  setSingleLayoutSlot({ marker: 'stored-single' })
   const host = makeHost()
   bootstrapFromLayout(layout, host, 'test-version')
   await flush()
@@ -250,9 +253,14 @@ setOsSingleLayoutSlot({ marker: 'stored-os-single' })
       && cBlob3.singleLayout.marker !== 'stored-single-c',
     'C6: after setPersistOsOverride(null) the write routes with the LIVE setting (non-OS: singleLayout carries the model)',
   )
-  assertEqual(
-    cBlob3?.osSingleLayout?.marker, 'stored-os-single-c',
-    'C7: osSingleLayout passes through stored once the run override is cleared',
+  // R2-1: the run's OS writes kept the in-memory OS slot in step with disk,
+  // so after the run the blob carries that last OS write, not the page-load
+  // copy (passing the stale copy through reverted the OS profile on disk).
+  assert(
+    cBlob3?.osSingleLayout != null
+      && cBlob3.osSingleLayout.marker === undefined
+      && Array.isArray(cBlob3.osSingleLayout.tabOrder),
+    'C7: osSingleLayout keeps the run\'s last OS write once the run override is cleared',
   )
 }
 
@@ -324,9 +332,14 @@ setOsSingleLayoutSlot({ marker: 'stored-os-single' })
       && dBlob2.singleLayout.marker !== 'stored-single-d',
     'D4: after setPersistOsOverride(null) the write routes with the LIVE setting (non-OS)',
   )
-  assertEqual(
-    dBlob2?.osSingleLayout?.marker, 'stored-os-single-d',
-    'D5: osSingleLayout passes through stored once the run override is cleared',
+  // R2-1: the run's OS writes kept the in-memory OS slot in step with disk,
+  // so after the run the blob carries that last OS write, not the page-load
+  // copy (passing the stale copy through reverted the OS profile on disk).
+  assert(
+    dBlob2?.osSingleLayout != null
+      && dBlob2.osSingleLayout.marker === undefined
+      && Array.isArray(dBlob2.osSingleLayout.tabOrder),
+    'D5: osSingleLayout keeps the run\'s last OS write once the run override is cleared',
   )
 }
 

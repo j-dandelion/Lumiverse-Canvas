@@ -68,6 +68,7 @@ mock.module('../../debug/log', () => ({
   dlog: () => {},
   dwarn: () => {},
   setDebug: () => {},
+  isDebug: () => false,
 }))
 
 mock.module('../../layout/snapshot', () => ({

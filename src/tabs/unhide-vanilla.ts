@@ -1,7 +1,10 @@
 import {
   isHostDrawerSettingsWritable,
   patchHostDrawerSettings,
+  readHostDrawerSettingsViaApi,
+  readLiveHostHiddenTabIds,
   refreshHostDrawerSettings,
+  writeLiveHostHiddenTabIds,
   writeHostDrawerSettingsViaApi,
 } from '../dom/host-settings'
 import { dlog } from '../debug/log'
@@ -89,17 +92,17 @@ export function startUnhideVanillaTabs(): () => void {
   const check = (): void => {
     if (stopped || !isLifecycleCurrent(generation)) return
 
-    let hostSettings
+    let hostHiddenRaw: string[] | null | undefined
     try {
       // The vanilla Configure Tabs UI can update this list without going
       // through Canvas, so read the current host store rather than the cache.
-      hostSettings = refreshHostDrawerSettings()
+      hostHiddenRaw = readLiveHostHiddenTabIds() ?? refreshHostDrawerSettings()?.hiddenTabIds
     } catch (err) {
       dlog('[tabs] refresh host settings for unhide failed', String(err))
       return
     }
 
-    const hostHidden = normalizeHiddenIds(hostSettings?.hiddenTabIds)
+    const hostHidden = normalizeHiddenIds(hostHiddenRaw)
     for (const id of hostHidden) pendingModelUnhideIds.add(id)
 
     if (hostHidden.length > 0) {
@@ -115,8 +118,8 @@ export function startUnhideVanillaTabs(): () => void {
       // Prefer the live store setter. If that bridge is unavailable in this
       // Lumiverse build, use Lumiverse's own authenticated settings endpoint.
       try {
-        if (isHostDrawerSettingsWritable()
-          && patchHostDrawerSettings({ hiddenTabIds: [] })) {
+        if (writeLiveHostHiddenTabIds([]) || (isHostDrawerSettingsWritable()
+          && patchHostDrawerSettings({ hiddenTabIds: [] }))) {
           dlog('[tabs] cleared Lumiverse hidden-tab list via store')
           void reconcileOwnedHiddenTabs()
           return
@@ -134,6 +137,14 @@ export function startUnhideVanillaTabs(): () => void {
           .then((ok) => {
             if (ok && !stopped && isLifecycleCurrent(generation)) {
               dlog('[tabs] cleared Lumiverse hidden-tab list via settings API')
+              // Lumiverse can skip applying the write while it has unsaved
+              // settings of its own; rewrite until the buttons show up.
+              void import('./adopt-host-hidden').then((m) => m.waitForHostTabs(
+                hostHidden,
+                () => !stopped && isLifecycleCurrent(generation),
+                () => writeHostDrawerSettingsViaApi({ hiddenTabIds: [] }),
+                false,
+              ))
             }
           })
           .finally(() => {
@@ -156,15 +167,15 @@ export function startUnhideVanillaTabs(): () => void {
       // early Configure click joins that request, or retries it if it failed.
       check()
 
-      let latest
+      let latest: string[] | null | undefined
       try {
-        latest = refreshHostDrawerSettings()
+        latest = readLiveHostHiddenTabIds() ?? refreshHostDrawerSettings()?.hiddenTabIds
       } catch (err) {
         dlog('[tabs] refresh host settings before Configure failed', String(err))
         return
       }
 
-      if (normalizeHiddenIds(latest?.hiddenTabIds).length === 0) {
+      if (normalizeHiddenIds(latest).length === 0) {
         await waitForPaint()
         return
       }
@@ -199,5 +210,11 @@ export function startUnhideVanillaTabs(): () => void {
   _activeStop = stop
   check()
   timer = setInterval(check, CHECK_INTERVAL_MS)
+  // Newer Lumiverse builds keep the settings store out of the fiber walk, so
+  // the first check can see no hidden list at all. Read the member's list
+  // from the settings API once; the cached copy feeds the next check.
+  void readHostDrawerSettingsViaApi().then(() => {
+    if (!stopped && isLifecycleCurrent(generation)) check()
+  })
   return stop
 }

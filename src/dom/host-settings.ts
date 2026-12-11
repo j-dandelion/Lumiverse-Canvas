@@ -14,7 +14,8 @@
 import { getMainSidebar, getMainPanel, getMainWrapper } from './lumiverse'
 import { getFiberFromElement } from './fiber'
 import { dlog } from '../debug/log'
-import { findStoreData, getStoreSnapshot } from '../store'
+import * as hostStore from '../store'
+import { findStoreData, getStoreSnapshot, findHostStoreApi, callHostStoreAction } from '../store'
 
 // ── Types ──
 
@@ -33,6 +34,10 @@ let _cachedDrawerSettings: HostDrawerSettings | null = null
 let _cachedSetSetting: ((key: string, value: unknown) => void) | null = null
 let _cacheTimestamp = 0
 const CACHE_TTL_MS = 3000
+// True once the fiber walk has found the live drawerSettings. Until then the
+// cache may hold the copy read from Lumiverse's settings API instead (newer
+// Lumiverse builds keep the store out of reach of the fiber walk).
+let _drawerSettingsFromFiber = false
 
 // ── Test seam ──
 
@@ -82,6 +87,7 @@ function scanForHostSettings(
 
       if (hasDrawerSettings) {
         _cachedDrawerSettings = state.drawerSettings as HostDrawerSettings
+        _drawerSettingsFromFiber = true
       }
       if (hasSetSetting) {
         _cachedSetSetting = state.setSetting as (key: string, value: unknown) => void
@@ -340,6 +346,10 @@ export async function writeHostDrawerSettingsViaApi(
       body: JSON.stringify({ value: merged }),
     })
     if (res.ok) {
+      if (!_drawerSettingsFromFiber) {
+        _cachedDrawerSettings = merged
+        _cacheTimestamp = Date.now()
+      }
       dlog('writeHostDrawerSettingsViaApi: ok', { patch })
       return true
     }
@@ -348,6 +358,147 @@ export async function writeHostDrawerSettingsViaApi(
   } catch (err) {
     dlog('writeHostDrawerSettingsViaApi: failed', String(err))
     return false
+  } finally {
+    clearTimeout(timeout)
+    signal?.removeEventListener('abort', abortFromCaller)
+  }
+}
+
+type LiveStoreState = { drawerSettings?: HostDrawerSettings; setSetting?: (key: string, value: unknown) => void }
+
+function liveStoreState(): LiveStoreState | null {
+  try {
+    const findApi = (hostStore as { findHostStoreApi?: () => { getState?: () => unknown } | null }).findHostStoreApi
+    const state = typeof findApi === 'function' ? findApi()?.getState?.() : null
+    return state && typeof state === 'object' ? state as LiveStoreState : null
+  } catch {
+    return null
+  }
+}
+
+/** Lumiverse's hidden-tab list from the live store, or null when unreachable. */
+export function readLiveHostHiddenTabIds(): string[] | null {
+  const live = liveStoreState()?.drawerSettings
+  if (!live || typeof live !== 'object') return null
+  return Array.isArray(live.hiddenTabIds) ? live.hiddenTabIds.slice() : []
+}
+
+/**
+ * N1: the hidden list Canvas handed back to Lumiverse when it was turned off,
+ * kept in Lumiverse's drawer settings. At the next boot, an id in this list
+ * that is missing from Lumiverse's list was unhidden while Canvas was off.
+ */
+export const RETURNED_HIDDEN_MARKER_KEY = 'canvasReturnedHiddenTabIds'
+
+/** The returned-list marker, or null when absent or unreadable. */
+export async function readHostReturnedHiddenTabIds(signal?: AbortSignal): Promise<string[] | null> {
+  const live = liveStoreState()?.drawerSettings as HostDrawerSettings | undefined
+  const source = live && typeof live === 'object'
+    ? live
+    : await readHostDrawerSettingsViaApi(signal)
+  const marker = source?.[RETURNED_HIDDEN_MARKER_KEY]
+  return Array.isArray(marker) ? marker.filter((id): id is string => typeof id === 'string') : null
+}
+
+/** Replace the hidden-tab list through the live store. False when unreachable.
+ *  `marker`: an array sets the returned-list marker, null removes it, and
+ *  undefined leaves it as it is. */
+export function writeLiveHostHiddenTabIds(ids: string[], marker?: string[] | null): boolean {
+  const state = liveStoreState()
+  if (!state?.drawerSettings || typeof state.setSetting !== 'function') return false
+  try {
+    const next: HostDrawerSettings = { ...state.drawerSettings, hiddenTabIds: ids }
+    if (marker === null) delete next[RETURNED_HIDDEN_MARKER_KEY]
+    else if (marker !== undefined) next[RETURNED_HIDDEN_MARKER_KEY] = marker
+    state.setSetting('drawerSettings', next)
+  } catch (err) {
+    dlog('writeLiveHostHiddenTabIds: store write failed', String(err))
+    return false
+  }
+  if (!_drawerSettingsFromFiber) {
+    _cachedDrawerSettings = { ...(_cachedDrawerSettings ?? state.drawerSettings), hiddenTabIds: ids }
+    _cacheTimestamp = Date.now()
+  }
+  return true
+}
+
+/**
+ * Lumiverse's current hidden-tab list, read from the live store when Canvas
+ * can reach it (through React hook deps; newer Lumiverse builds keep it out
+ * of the fiber walk above), else from the settings API. Null when neither
+ * answers.
+ */
+export async function readHostHiddenTabIds(signal?: AbortSignal): Promise<string[] | null> {
+  const live = readLiveHostHiddenTabIds()
+  if (live) return live
+  const cached = getHostDrawerSettings()
+  if (cached && Array.isArray(cached.hiddenTabIds) && cached.hiddenTabIds.length > 0) {
+    return cached.hiddenTabIds.slice()
+  }
+  const viaApi = await readHostDrawerSettingsViaApi(signal)
+  return viaApi ? (Array.isArray(viaApi.hiddenTabIds) ? viaApi.hiddenTabIds.slice() : []) : null
+}
+
+/**
+ * Replace Lumiverse's hidden-tab list. Prefers the live store's setSetting,
+ * which re-renders the drawer at once and persists through Lumiverse's own
+ * save path; falls back to the settings API, which Lumiverse only applies
+ * when it has no unsaved settings of its own.
+ */
+export async function writeHostHiddenTabIds(
+  ids: string[],
+  signal?: AbortSignal,
+  marker?: string[] | null,
+): Promise<boolean> {
+  if (writeLiveHostHiddenTabIds(ids, marker)) return true
+  return writeHostDrawerSettingsViaApi({
+    hiddenTabIds: ids,
+    ...(marker !== undefined ? { [RETURNED_HIDDEN_MARKER_KEY]: marker } : {}),
+  }, signal)
+}
+
+/**
+ * Read drawer settings through Lumiverse's settings API. When the fiber walk
+ * cannot reach the live store, the result also becomes the cached copy that
+ * getHostDrawerSettings / refreshHostDrawerSettings return, so readers such
+ * as the hidden-tab sync see the member's real Lumiverse hidden list.
+ * Returns null when the API is unreachable or the row is unreadable; an
+ * unwritten row (404) reads as `{}`.
+ */
+export async function readHostDrawerSettingsViaApi(
+  signal?: AbortSignal,
+): Promise<HostDrawerSettings | null> {
+  const controller = new AbortController()
+  const abortFromCaller = () => controller.abort()
+  if (signal?.aborted) controller.abort()
+  else signal?.addEventListener('abort', abortFromCaller, { once: true })
+  const timeout = setTimeout(() => controller.abort(), 3000)
+  try {
+    const doFetch = _settingsApiFetch ?? ((url: string, init?: RequestInit) => fetch(url, init))
+    const res = await doFetch('/api/v1/settings/drawerSettings', {
+      signal: controller.signal,
+      method: 'GET',
+      credentials: 'include',
+      headers: { Accept: 'application/json' },
+    })
+    let value: HostDrawerSettings
+    if (res.status === 404) {
+      value = {}
+    } else {
+      if (!res.ok) return null
+      const row = (await res.json()) as { value?: unknown } | null
+      if (!row || typeof row.value !== 'object' || row.value === null) return null
+      value = row.value as HostDrawerSettings
+    }
+    findHostSettings()
+    if (!_drawerSettingsFromFiber) {
+      _cachedDrawerSettings = value
+      _cacheTimestamp = Date.now()
+    }
+    return value
+  } catch (err) {
+    dlog('readHostDrawerSettingsViaApi: failed', String(err))
+    return null
   } finally {
     clearTimeout(timeout)
     signal?.removeEventListener('abort', abortFromCaller)
@@ -369,5 +520,84 @@ export function clearHostSettingsCache(): void {
   _cachedDrawerSettings = null
   _cachedSetSetting = null
   _cacheTimestamp = 0
+  _drawerSettingsFromFiber = false
   _testSetSetting = null
+}
+
+// ── Lumiverse "Center chat when the sidebar is open" bridge ──
+//
+// Host setting key `centerChatWithSidebar` (boolean, default false). The
+// host's ChatView adds `.chatColumnCentered` while it is on. Canvas's
+// "Smoother chat centering" (`chatReflow`) keeps it in two-way sync; see
+// src/chat/host-center-sync.ts.
+
+const CENTER_CHAT_KEY = 'centerChatWithSidebar'
+
+type SubscribableStore = {
+  getState?: () => Record<string, unknown> | null
+  subscribe?: (listener: (state: Record<string, unknown>) => void) => () => void
+}
+
+/** Current host value, or null when the host store is not reachable. */
+export function readHostCenterChatWithSidebar(): boolean | null {
+  const state = findHostStoreApi()?.getState?.()
+  // R2-3c: before Lumiverse loads the account's settings the store holds its
+  // defaults, which are not the member's choice.
+  if (state?.fullSettingsLoaded === false) return null
+  const v = state?.[CENTER_CHAT_KEY]
+  return typeof v === 'boolean' ? v : null
+}
+
+/** Call `onReady` once the host's real value can be read (polls, 15s cap). */
+export function whenHostCenterChatReady(onReady: (value: boolean) => void): () => void {
+  let cancelled = false
+  const started = Date.now()
+  const tick = () => {
+    if (cancelled) return
+    const v = readHostCenterChatWithSidebar()
+    if (v !== null) { onReady(v); return }
+    if (Date.now() - started < 15_000) timer = setTimeout(tick, 250)
+  }
+  let timer: ReturnType<typeof setTimeout> | null = setTimeout(tick, 250)
+  return () => { cancelled = true; if (timer) clearTimeout(timer) }
+}
+
+/**
+ * Write the host value. Prefers the host's own `setSetting` action (live
+ * store update + the host's PUT), and falls back to the settings API
+ * (`PUT /api/v1/settings/centerChatWithSidebar`, the server then broadcasts
+ * SETTINGS_UPDATED so open pages pick it up).
+ */
+export async function writeHostCenterChatWithSidebar(value: boolean): Promise<boolean> {
+  if (callHostStoreAction('setSetting', CENTER_CHAT_KEY, value)) return true
+  try {
+    const doFetch = _settingsApiFetch ?? ((url: string, init?: RequestInit) => fetch(url, init))
+    const res = await doFetch(`/api/v1/settings/${CENTER_CHAT_KEY}`, {
+      method: 'PUT',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ value }),
+    })
+    return res.ok
+  } catch (err) {
+    dlog('writeHostCenterChatWithSidebar: failed', String(err))
+    return false
+  }
+}
+
+/** Call `onChange` on every host transition of the setting. */
+export function subscribeHostCenterChatWithSidebar(onChange: (value: boolean) => void): () => void {
+  const api = findHostStoreApi() as SubscribableStore | null
+  if (!api?.subscribe) return () => {}
+  let last = readHostCenterChatWithSidebar()
+  return api.subscribe((state) => {
+    // Settings still loading: the value is a default, not a member change.
+    if (state?.fullSettingsLoaded === false) return
+    const v = state?.[CENTER_CHAT_KEY]
+    if (typeof v !== 'boolean') return
+    if (last === null) { last = v; return }
+    if (v === last) return
+    last = v
+    onChange(v)
+  })
 }

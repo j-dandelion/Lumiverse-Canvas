@@ -370,10 +370,20 @@ export function installIntercept(
   //    touchend fires BEFORE click, so Lumiverse's handleSendTouchEnd
   //    calls handleSend() before our click handler runs. This handler
   //    intercepts the touch event and dispatches slash commands first.
-  const touchHandler = (e: TouchEvent) => {
+  //
+  //    Lumiverse now sends a touch tap from the button's `pointerup`
+  //    (handleSendPointerUp), which fires BEFORE touchend — so the touchend
+  //    intercept alone was too late and "/help" was posted as a chat message
+  //    (Round 2 M2). The same handler therefore also runs on a touch/pen
+  //    pointerup; whichever fires first consumes the command and empties the
+  //    textarea, so the later events find nothing to parse.
+  const touchHandler = (e: TouchEvent | PointerEvent) => {
     const target = e.target as HTMLElement | null
     if (!target) return
-    if (!target.closest(SELECTOR_SEND_BTN)) return
+    const sendBtn = target.closest<HTMLElement>(SELECTOR_SEND_BTN)
+    if (!sendBtn) return
+    const pointer = typeof PointerEvent !== 'undefined' && e instanceof PointerEvent ? e : null
+    if (pointer && pointer.pointerType !== 'touch' && pointer.pointerType !== 'pen') return
 
     const ta = document.querySelector<HTMLTextAreaElement>(SELECTOR_TEXTAREA)
     if (!ta) return
@@ -401,6 +411,31 @@ export function installIntercept(
     e.stopPropagation()
     e.stopImmediatePropagation()
 
+    if (pointer) {
+      // Lumiverse's pointerdown armed its hold-to-queue timers and captured
+      // the pointer; with its pointerup swallowed, cancel them the way a
+      // real pointercancel would so the button does not stay "holding".
+      try {
+        sendBtn.dispatchEvent(new PointerEvent('pointercancel', {
+          bubbles: true, cancelable: false, pointerId: pointer.pointerId, pointerType: pointer.pointerType,
+        }))
+      } catch { /* PointerEvent constructor unavailable */ }
+      // The browser still fires a click after this pointerup. With the
+      // textarea now empty, Lumiverse's click handler would treat it as an
+      // empty Send (start a generation), so swallow that one click — the
+      // same follow-up suppression Lumiverse applies after its own pointerup.
+      const swallowClick = (ev: MouseEvent) => {
+        const t = ev.target as HTMLElement | null
+        if (!t?.closest(SELECTOR_SEND_BTN)) return
+        ev.preventDefault()
+        ev.stopPropagation()
+        ev.stopImmediatePropagation()
+        document.removeEventListener('click', swallowClick, true)
+      }
+      document.addEventListener('click', swallowClick, true)
+      setTimeout(() => document.removeEventListener('click', swallowClick, true), 800)
+    }
+
     setSkipNextTextChange()
     setControlledValue(ta, '')
 
@@ -409,6 +444,7 @@ export function installIntercept(
   }
 
   document.addEventListener('touchend', touchHandler, true)
+  document.addEventListener('pointerup', touchHandler, true)
 
   // ── Suggest overlay: forward textarea input to the runtime, which decides
   //    whether to show or hide the popup. The inputHandler is a thin relay.
@@ -439,6 +475,7 @@ export function installIntercept(
     document.removeEventListener('keydown', keydownHandler, true)
     document.removeEventListener('click', clickHandler, true)
     document.removeEventListener('touchend', touchHandler, true)
+    document.removeEventListener('pointerup', touchHandler, true)
     document.removeEventListener('input', inputHandler, true)
     document.removeEventListener('compositionstart', compositionStartHandler, true)
     document.removeEventListener('compositionend', compositionEndHandler, true)

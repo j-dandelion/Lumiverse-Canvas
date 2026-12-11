@@ -5,18 +5,23 @@
     "": {
       "name": "canvas",
       "dependencies": {
-        "lumiverse-spindle-types": "^0.5.24",
+        "lumiverse-spindle-types": "^0.6.84",
         "preact": "^10.29.2",
       },
       "devDependencies": {
+        "@types/bun": "^1.4.5",
         "@types/node": "^25.9.2",
       },
     },
   },
   "packages": {
+    "@types/bun": ["@types/bun@1.4.5", "", { "dependencies": { "bun-types": "1.4.5" } }, "sha512-DpgwNI9z0L1S0gtb45QLCWgwCUcMLnsHYMJHQvpNj7erGiCGBvpggltAIeARrtobNMKMuy0UP7i56tKKgwFs/Q=="],
+
     "@types/node": ["@types/node@25.9.2", "", { "dependencies": { "undici-types": ">=7.24.0 <7.24.7" } }, "sha512-G05zqtJhcDLb8uslf5EjCxXg9G1KQxiV8OS0R26IC//Eoyitzqe8z37I7cqvnZlrlSfgocQRfSn/AHBZJJFyGw=="],
 
-    "lumiverse-spindle-types": ["lumiverse-spindle-types@0.5.24", "", {}, "sha512-xCgvkoZYFB9recvkSy/r8Bja1gHqE8hX/CXNb03ROgajA5Ox2nBdKkpekGyFP6igIZnAvyOANzw+xDDzUGUZLA=="],
+    "bun-types": ["bun-types@1.4.5", "", { "dependencies": { "@types/node": "*", "undici-types": "*" } }, "sha512-ECHn+9dhL3wv0G6u0+7dQvrnaimXiRDxxerYBmhTaLyJEEuvTPWk2Fye3XIf5Y++JIIiHKfQw4Z7V5D8KuiXbg=="],
+
+    "lumiverse-spindle-types": ["lumiverse-spindle-types@0.6.84", "", {}, "sha512-nlrKYn8fkSPsrOnlpjYmGcAVY50H7N6WFOF5MzlvJa9ZbQSWGRU1fNhMGjAnInlQJA5QJuN99muuewe2tVe9EQ=="],
 
     "preact": ["preact@10.29.2", "", {}, "sha512-7tNmwg/7mzzAoB/8kSg6Hl37JraAZw3Z3A0JSY7VXlZwo82Xn0G7wKbNNs2qoF4ZEEsQGTwDAroNdqKs1ofJxQ=="],
 

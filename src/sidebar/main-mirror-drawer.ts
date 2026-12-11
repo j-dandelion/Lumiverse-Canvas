@@ -14,9 +14,10 @@
 //
 // Canvas-only — no Lumiverse source changes.
 
-import { getMainPanelContent, getMainWrapper, getMainDrawerWidth } from '../dom/lumiverse'
+import { getModelDrawerWidth, setPhoneWidthActive } from '../layout/desktop-widths'
+import { getMainPanelContent, getMainSidebar, getMainWrapper, getMainDrawerWidth } from '../dom/lumiverse'
 import { clampSidebarWidth } from '../dom/clamp'
-import { getMainDrawerSide, isMainDrawerOpen } from '../store'
+import { findHostStoreApi, getMainDrawerSide, isMainDrawerOpen } from '../store'
 import {
   getDrawerLocation,
   getSettings,
@@ -218,12 +219,16 @@ export function persistCanvasMainOpenState(): void {
   // parity) instead of waiting for the next host-sync. Dynamic import keeps
   // the module graph cycle-free; a failed dispatch is swallowed — the next
   // host-sync re-converges the model from the shell via observe().
+  const phoneViewport = isMobileViewport()
   void import('../recon/dispatch')
     .then((m) => m.dispatch({
       t: 'setDrawer',
       side: 'primary',
       open: _open,
-      width: readWidthCssVar(MAIN_MIRROR_WIDTH_VAR, 420),
+      // On a phone the var holds the full-bleed screen width, not the
+      // member's drawer width: persisting it replaced the desktop width
+      // (Round 2 M5). Open state only there.
+      ...(phoneViewport ? {} : { width: readWidthCssVar(MAIN_MIRROR_WIDTH_VAR, 420) }),
     }))
     .catch((err: unknown) => {
       dwarn(`[main-mirror] setDrawer(primary) dispatch failed: ${err}`)
@@ -363,9 +368,14 @@ export function setCanvasMainNoActive(noActive: boolean): void {
 /** Called after mirror tab click to open + title. Content already in shell. */
 export function onMainMirrorTabActivated(
   title?: string,
-  opts?: { open?: boolean },
+  opts?: { open?: boolean; diagnosticTag?: string; stillSelected?: () => boolean },
 ): void {
-  if (!_active) return
+  if (!_active) {
+    if (opts?.diagnosticTag) {
+      dlog(`[main-mirror] move-content-diagnostic ${JSON.stringify({ tag: opts.diagnosticTag, phase: 'mirror-inactive' })}`)
+    }
+    return
+  }
   if (title) setCanvasMainTitle(title)
 
   // Diagnostic: the parked content state at every activation. Children of
@@ -392,6 +402,9 @@ export function onMainMirrorTabActivated(
 
   // Host React may swap panel children a frame later — re-park if needed.
   ensureHostContentParked()
+  if (opts?.diagnosticTag) {
+    logMainMoveContentDiagnostic(opts.diagnosticTag, 'after-immediate-park')
+  }
   if (opts?.open === false) {
     // Content re-assert only (boot placement pass): the persisted layout owns
     // open/close. Without this, the pass's re-assert (and its +500ms retry)
@@ -402,7 +415,122 @@ export function onMainMirrorTabActivated(
   } else {
     openCanvasMainDrawer()
   }
-  requestAnimationFrame(() => ensureHostContentParked())
+  const diagnosticShell = _shell
+  const followReplacement = (phase: string) => {
+    if (!_active || _shell !== diagnosticShell) return
+    if (opts?.stillSelected && !opts.stillSelected()) return
+    ensureHostContentParked()
+    if (opts?.diagnosticTag) logMainMoveContentDiagnostic(opts.diagnosticTag, phase)
+  }
+  requestAnimationFrame(() => followReplacement('after-next-frame-park'))
+  // Extension roots can replace panelContent after the next frame. Follow
+  // the live host node without navigating again or opening the drawer.
+  if (opts?.stillSelected || opts?.diagnosticTag) {
+    for (const delay of [100, 500, 1500]) {
+      setTimeout(() => followReplacement(`after-${delay}ms`), delay)
+    }
+  }
+}
+
+/** Debug-only snapshots for a move handoff; these never alter host state. */
+function logMainMoveContentDiagnostic(tag: string, phase: string): void {
+  const describe = (node: Element | null): Record<string, unknown> | null => {
+    if (!node) return null
+    const el = node as HTMLElement
+    let rect: { x: number; y: number; width: number; height: number } | null = null
+    let computed: Record<string, string> | null = null
+    try {
+      const r = el.getBoundingClientRect()
+      rect = {
+        x: Math.round(r.x), y: Math.round(r.y),
+        width: Math.round(r.width), height: Math.round(r.height),
+      }
+    } catch { /* DOM test stub */ }
+    try {
+      if (typeof getComputedStyle === 'function') {
+        const s = getComputedStyle(el)
+        computed = {
+          display: s.display,
+          visibility: s.visibility,
+          opacity: s.opacity,
+          pointerEvents: s.pointerEvents,
+        }
+      }
+    } catch { /* detached/test node */ }
+    const childSummary = (child: Element) => {
+      const c = child as HTMLElement
+      return {
+        tag: c.tagName,
+        className: String(c.className ?? '').slice(0, 100),
+        id: c.id || undefined,
+        tabId: c.getAttribute?.('data-tab-id') ?? undefined,
+        moved: c.hasAttribute?.('data-canvas-moved') ?? false,
+        childCount: c.children?.length ?? 0,
+        grandchildren: Array.from(c.children ?? []).slice(0, 3).map((g) => {
+          const e = g as HTMLElement
+          return `${e.tagName}.${String(e.className ?? '').slice(0, 60)}`
+        }),
+      }
+    }
+    return {
+      tag: el.tagName,
+      className: String(el.className ?? '').slice(0, 120),
+      id: el.id || undefined,
+      connected: el.isConnected,
+      parent: el.parentElement
+        ? `${el.parentElement.tagName}.${String(el.parentElement.className ?? '').slice(0, 80)}`
+        : null,
+      inline: {
+        display: el.style?.display ?? '',
+        visibility: el.style?.visibility ?? '',
+        opacity: el.style?.opacity ?? '',
+        position: el.style?.position ?? '',
+      },
+      computed,
+      rect,
+      childCount: el.children?.length ?? 0,
+      children: Array.from(el.children ?? []).slice(0, 4).map(childSummary),
+    }
+  }
+
+  let hostDrawer: Record<string, unknown> | null = null
+  try {
+    const state = findHostStoreApi()?.getState?.() as Record<string, unknown> | undefined
+    if (state) {
+      hostDrawer = {
+        drawerTab: state.drawerTab ?? null,
+        drawerOpen: state.drawerOpen ?? null,
+        pendingActiveTabReset: state.pendingActiveTabReset ?? null,
+      }
+    }
+  } catch { /* diagnostic only */ }
+
+  let activeButton: Record<string, unknown> | null = null
+  try {
+    const button = getMainSidebar()?.querySelector(
+      'button.tabBtnActive, button[class*="tabBtnActive"]',
+    ) as HTMLElement | null
+    if (button) {
+      activeButton = {
+        tabId: button.getAttribute('data-tab-id'),
+        title: button.getAttribute('title'),
+        ariaHidden: button.getAttribute('aria-hidden'),
+        className: String(button.className ?? '').slice(0, 120),
+      }
+    }
+  } catch { /* diagnostic only */ }
+
+  const snapshot = {
+    tag,
+    phase,
+    canvas: { active: _active, open: _open, title: _shell?.title.textContent ?? null },
+    hostDrawer,
+    activeButton,
+    queriedHostPanelContent: describe(getMainPanelContent()),
+    cachedPanelContent: describe(_contentEl),
+    shellContent: describe(_shell?.content ?? null),
+  }
+  dlog(`[main-mirror] move-content-diagnostic ${JSON.stringify(snapshot)}`)
 }
 
 export function __resetMainMirrorForTest(): void {
@@ -464,6 +592,7 @@ export function syncMainMirrorToViewport(): void {
       // Host zooms its children — innerWidth is device-px; un-scale to CSS px
       // (same approximation createDrawerShell uses for the transform var).
       const w = Math.round(window.innerWidth / readUiScale())
+      setPhoneWidthActive('primary', true)
       document.documentElement.style.setProperty(MAIN_MIRROR_WIDTH_VAR, `${w}px`)
       _shell.drawer.style.width = FULL_BLEED_WIDTH_EXPR
       _shell.wrapper.style.transform = _open
@@ -474,11 +603,18 @@ export function syncMainMirrorToViewport(): void {
       const handles = _shell.drawer.querySelectorAll('.sidebar-ux-resize-handle')
       for (const h of Array.from(handles)) (h as HTMLElement).remove()
     } else {
-      const w = _desktopWidth != null
-        ? Math.ceil(clampSidebarWidth(_desktopWidth))
-        : readWidthCssVar(MAIN_MIRROR_WIDTH_VAR, 420)
+      // The model holds the member's desktop width (phone phases never
+      // write it). Prefer it: the width captured at cross-down can itself be
+      // the phone width when the page loaded on a phone (Round 2 M5).
+      const modelWidth = getModelDrawerWidth('primary')
+      const w = modelWidth != null
+        ? Math.ceil(clampSidebarWidth(modelWidth))
+        : _desktopWidth != null
+          ? Math.ceil(clampSidebarWidth(_desktopWidth))
+          : readWidthCssVar(MAIN_MIRROR_WIDTH_VAR, 420)
       _desktopWidth = null
       document.documentElement.style.setProperty(MAIN_MIRROR_WIDTH_VAR, `${w}px`)
+      setPhoneWidthActive('primary', false)
       _shell.drawer.style.width = `var(${MAIN_MIRROR_WIDTH_VAR}, 420px)`
       _shell.wrapper.style.transform = _open
         ? 'translateX(0)'

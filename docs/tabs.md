@@ -114,14 +114,23 @@ The legacy `tabs/activation-handoff.ts` orchestration was **deleted** (Task 10.5
 
 When the moved key was the source side's active, `applyMove` adopts `activeAfterRemoval(model, from, key)` — the nearest **visible** neighbor: the tab immediately above the moved slot, else the first selectable below (skipping hidden), else `null`. This is the durable truth of "Part A + Part B".
 
-### Chrome layer (taskbar mode, `sidebar/main-tab-pin.ts` + `recon/dispatch.ts`)
+### Chrome layer (main shell, `main-renderer.ts` + `recon/dispatch.ts`)
 
-The mirror key, header title, and host content must follow the model's replacement — `placementFirstMoveByLiveId` applies `adoptMainMirrorNeighbor(btn, title)` after a move of the mirror's active tab:
+For a primary → secondary move, the owned model selects the source replacement when the moved tab was active. After placement, `applyMainMirrorMoveChrome` reasserts the current `model.active.primary` in Lumiverse and settles the main shell's content:
 
-- Sets the mirror key to the neighbor (`id__<id>`), clicks the neighbor's host button (content settle), updates the header.
-- May override a user-picked key (the user's own move drove it) but keeps `userPicked: true` so a later restore activation still can't clobber it.
-- `findNeighborHostButtonFor(tabId)` resolves the neighbor from the **host drawer's visible button order** (above, else below, skipping Settings) — captured **before** placement because the moved button is hidden afterward.
-- The model converges via a follow-up `activate` intent when its active lags the mirror key (mirror clicks don't reliably produce host-syncs).
+- Resolve the host button with `findMainTabButton`, then use `navigateHostTab` rather than assuming `.click()` works. Foldered/organized tabs can have an `aria-hidden` anchor with no click handler; those go through `openDrawer`. A visible click that leaves host `drawerTab` unchanged is not success (live-verified 2026-11-01: Council's click returned while `drawerTab` stayed `profile`, so the parked panel stayed empty). `navigateHostTab` then calls `setDrawerTab` and does not force the drawer open.
+- Call `onMainMirrorTabActivated(title, { open: false })` after host navigation. This re-parks host `panelContent` synchronously, on the next frame, and at 100/500/1500 ms if Lumiverse replaces the node during the move, without navigating again or changing the drawer's saved open state. A newer model primary aborts the follow-up.
+- The model remains the selection authority; do not adopt Lumiverse's potentially stale `tabBtnActive` after placement. A newer model primary selection supersedes the pending handoff.
+- Live DnD captures active selections before its mid-drag DOM changes, then uses this same post-commit handoff. Context-menu and non-organization Configure moves share the helper. While tab folders are on, strip drag is disabled and the organization commit owns this tail itself — do not stop at `host.activate` / `commandDrawerOpen`, and do not activate the primary a second time.
+
+### First-open panel warmup
+
+Built-in panels are lazy. Lumiverse preloads the chunk from the host button's
+pointerenter / pointerdown / focus so the first open skips `DrawerPanelLoading`.
+Canvas buttons are not those host buttons. `tabs/host-preload.ts` relays the
+host props (code-only — never `getBuiltInTabRoot`) from mirror, secondary, and
+Start-menu intent, and `navigateHostTab` preloads before it clicks or writes
+the store. Live-verified on the common strip. See [pitfalls.md](pitfalls.md) §33.
 
 ### Mirror active-key rules (taskbar mode)
 

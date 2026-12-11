@@ -14,6 +14,9 @@
 // menu item creation, positioning, and event handlers from the tab button
 // management logic.
 
+import { safeTopPx } from '../dom/safe-area'
+import { itemId, relocateOrganizationItem } from '../core/organization'
+import type { Side } from '../core/model'
 import { getTabSidebar } from '../tabs/assignment'
 import { getHost, getModel, dispatchMoveByLiveId, placementFirstMoveByLiveId } from '../recon/dispatch'
 import { getSettings, isOsModeEnabled } from '../settings/state'
@@ -36,6 +39,7 @@ export function __setShowAssignmentMenuForTest(fn: typeof _showAssignmentMenuOve
 }
 
 let _contextMenu: HTMLElement | null = null
+let _organizationDismiss: (() => void) | null = null
 // Tracks the element that originated the currently-open menu. Used to
 // ignore the synthesized click that browsers dispatch at the end of a
 // long-press — when that click lands on the same element that opened
@@ -43,6 +47,7 @@ let _contextMenu: HTMLElement | null = null
 let _lastContextMenuTarget: HTMLElement | null = null
 
 export function hideAssignmentMenu(): void {
+  _organizationDismiss?.(); _organizationDismiss = null
   if (_contextMenu) {
     _contextMenu.remove()
     _contextMenu = null
@@ -171,11 +176,16 @@ export function showAssignmentMenu(
   // Adjust if off-screen
   requestAnimationFrame(() => {
     const rect = _contextMenu!.getBoundingClientRect()
+    // M6: keep the menu's top-left on screen too when it is larger than the
+    // viewport (a phone in landscape), so its first items stay reachable.
     if (rect.right > window.innerWidth) {
-      _contextMenu!.style.left = `${window.innerWidth - rect.width - 8}px`
+      _contextMenu!.style.left = `${Math.max(8, window.innerWidth - rect.width - 8)}px`
     }
+    const minTop = safeTopPx() + 8
     if (rect.bottom > window.innerHeight) {
-      _contextMenu!.style.top = `${window.innerHeight - rect.height - 8}px`
+      _contextMenu!.style.top = `${Math.max(minTop, window.innerHeight - rect.height - 8)}px`
+    } else if (rect.top < minTop) {
+      _contextMenu!.style.top = `${minTop}px`
     }
   })
 }
@@ -188,6 +198,8 @@ function createAssignmentContextMenu(): HTMLElement {
     position: fixed;
     z-index: 11000;
     min-width: 180px;
+    max-height: calc(100vh - 16px);
+    overflow-y: auto;
     padding: 4px;
     background: var(--lumiverse-bg-deep);
     border: 1px solid var(--lumiverse-border);
@@ -195,6 +207,9 @@ function createAssignmentContextMenu(): HTMLElement {
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.04);
     animation: contextMenuIn 120ms ease-out forwards;
     transform-origin: top left;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
     display: none;
   `
   return menu
@@ -264,4 +279,29 @@ function createAssignmentContextMenuItem(label: string, onClick: () => void, opt
     hideAssignmentMenu()
   })
   return item
+}
+
+/** Organization menus identify real containers, never fabricated tab IDs. */
+export function showOrganizationMenu(x: number, y: number, clickedSide: Side, id: string, originatingTarget?: HTMLElement): void {
+  // Read the side from the model, not from the strip node's closure: a folder
+  // or divider node created on one side keeps its listener after the item is
+  // moved, so the captured side can be stale ("Move to main drawer" shown on
+  // a folder that is already in the main drawer).
+  const live = getModel()?.organization
+  const side: Side = live?.primary.some(item => itemId(item) === id) ? 'primary'
+    : live?.secondary.some(item => itemId(item) === id) ? 'secondary'
+    : clickedSide
+  hideAssignmentMenu()
+  _contextMenu = createAssignmentContextMenu(); document.body.appendChild(_contextMenu)
+  _contextMenu.appendChild(createAssignmentContextMenuItem('Configure tabs', () => { void import('./configure-modal').then(m => m.openConfigureTabsModal(id.replace(/^(folder|divider):/, ''))) }))
+  if (getSettings().secondSidebarEnabled || side === 'secondary') _contextMenu.appendChild(createAssignmentContextMenuItem(side === 'primary' ? 'Move to second drawer' : 'Move to main drawer', () => {
+    const model = getModel(); if (!model) return
+    void import('./organization-actions').then(m => m.commitOrganization(org => relocateOrganizationItem(org, id, side === 'primary' ? 'secondary' : 'primary'))).catch(error => { void import('./organization-actions').then(m => m.showOrganizationError(error)) })
+  }))
+  _contextMenu.style.left = `${Math.max(8, x)}px`; _contextMenu.style.top = `${Math.max(safeTopPx() + 8, y)}px`; _contextMenu.style.display = 'block'; _lastContextMenuTarget = originatingTarget ?? null
+  const outside = (event: Event) => { if (_contextMenu?.contains(event.target as Node)) return; hideAssignmentMenu() }
+  const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') hideAssignmentMenu() }
+  document.addEventListener('pointerdown', outside, true); document.addEventListener('keydown', escape, true)
+  _organizationDismiss = () => { document.removeEventListener('pointerdown', outside, true); document.removeEventListener('keydown', escape, true) }
+  requestAnimationFrame(() => { if (!_contextMenu) return; const rect = _contextMenu.getBoundingClientRect(); if (rect.right > window.innerWidth) _contextMenu.style.left = `${Math.max(8, window.innerWidth - rect.width - 8)}px`; if (rect.bottom > window.innerHeight) _contextMenu.style.top = `${Math.max(safeTopPx() + 8, window.innerHeight - rect.height - 8)}px` })
 }

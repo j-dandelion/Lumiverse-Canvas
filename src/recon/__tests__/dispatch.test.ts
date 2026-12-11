@@ -657,7 +657,7 @@ async function testDispatchPersistsModel() {
 // update the active dual profile as well as the top-level live layout. The
 // dual profile is the boot-recovery source when settings still say dual.
 async function testLastSecondaryMovePersistsEmptyDualProfile() {
-  async function exercise(useBatch: boolean, label: string) {
+  async function exercise(useBatch: boolean | 'organization', label: string) {
     const host = new FakeHost([
       makeLiveTab(PROFILE, 'h:profile', 'primary', { activeInPrimary: true }),
       makeLiveTab(B, 'h:b', 'secondary', { activeInSecondary: true }),
@@ -687,7 +687,11 @@ async function testLastSecondaryMovePersistsEmptyDualProfile() {
     writes.length = 0
 
     const move: Intent = { t: 'move', key: B, to: 'primary', index: 1, activateDest: true }
-    if (useBatch) await dispatchBatch([move])
+    if (useBatch === 'organization') {
+      // R2-1 sibling: Configure Tabs moves tabs between drawers by rewriting
+      // the organization, not with a move intent.
+      await dispatch({ t: 'setOrganization', organization: { version: 1, primary: [{ type: 'tab', key: PROFILE }, { type: 'tab', key: B }], secondary: [] } } as Intent)
+    } else if (useBatch) await dispatchBatch([move])
     else await dispatch(move)
     await flush()
 
@@ -710,6 +714,7 @@ async function testLastSecondaryMovePersistsEmptyDualProfile() {
 
   await exercise(false, 'D14e: direct move ')
   await exercise(true, 'D14f: batch move ')
+  await exercise('organization', 'D14g: organization move ')
 }
 
 // The boot retry window intentionally blocks partial model writes. An

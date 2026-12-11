@@ -7,8 +7,10 @@ import type { HostPort, LiveTabId, ReconcileReport } from '../host/port'
 import { reconcile } from './reconcile'
 import { serializeModelToLayout, buildModelFromLayout, type LegacyLayout } from '../persist/layout-model'
 import { saveLayoutToDisk } from '../persist/layout-repo'
-import { getSingleLayoutSlot, getDualLayoutSlot, getOsSingleLayoutSlot, getOsDualLayoutSlot, setDualLayoutSlot, setOsDualLayoutSlot, isOsModeEnabled, getSettings, getLastLoadedLayout } from '../settings/state'
+import { noteModelDrawerWidths } from '../layout/desktop-widths'
+import { getSingleLayoutSlot, getDualLayoutSlot, getOsSingleLayoutSlot, getOsDualLayoutSlot, setSingleLayoutSlot, setDualLayoutSlot, setOsSingleLayoutSlot, setOsDualLayoutSlot, isOsModeEnabled, getSettings, getLastLoadedLayout } from '../settings/state'
 import { dlog, dwarn } from '../debug/log'
+import { currentLifecycleGeneration, isLifecycleCurrent } from '../lifecycle/instance'
 
 let _host: HostPort | null = null
 let _model: LayoutModel | null = null
@@ -123,6 +125,7 @@ function commitModel(next: LayoutModel | null): void {
   if (_model === next) return
   _model = next
   if (next === null) return
+  noteModelDrawerWidths(next.drawers.primary.width, next.drawers.secondary.width)
   for (const cb of Array.from(_modelSubscribers)) {
     try { cb() } catch { /* subscriber errors must not break the queue */ }
   }
@@ -200,8 +203,8 @@ function mergeResolvedInto(current: LayoutModel, rebuilt: LayoutModel): LayoutMo
     hidden: keepUser ? current.hidden : hidden,
     menuHidden: keepUser ? current.menuHidden : menuHidden,
     active: {
-      primary: current.active.primary ?? rebuilt.active.primary,
-      secondary: current.active.secondary ?? rebuilt.active.secondary,
+      primary: current.folderBrowser?.primary ? null : current.active.primary ?? rebuilt.active.primary,
+      secondary: current.folderBrowser?.secondary ? null : current.active.secondary ?? rebuilt.active.secondary,
     },
     drawers: keepUser ? current.drawers : rebuilt.drawers,
     side: keepUser ? current.side : rebuilt.side,
@@ -235,7 +238,7 @@ function mergeResolvedInto(current: LayoutModel, rebuilt: LayoutModel): LayoutMo
 function markPendingWindowUserIntent(intent: Intent): void {
   if (_pendingLayout === null) return
   const t = intent.t
-  if (t === 'setDrawer' || t === 'swapSides' || t === 'setHidden' || t === 'setMenuHidden') {
+  if (t === 'setDrawer' || t === 'swapSides' || t === 'setHidden' || t === 'setMenuHidden' || t === 'setOrganization' || t === 'browseFolder') {
     _pendingWindowUserState = true
   }
 }
@@ -512,7 +515,7 @@ function buildPersistedBlob(model: LayoutModel, resolve: (key: TabKey) => string
   // session — the OS slots keep their stored copies, symmetric with closed.
   const base: LegacyLayout = os
     ? layout
-    : { ...layout, closedTabIds: [], menuHiddenTabIds: [] }
+    : { ...layout, closedTabIds: [], menuHiddenTabIds: [], closeHidden: [], ...(layout.leafState ? { leafState: { ...layout.leafState, closed: [], menuHidden: [] } } : {}) }
   // Facet freeze — mirrors `layout/snapshot.ts` buildPersistedLayout: a
   // disabled persistDrawerOpenState / persistDrawerWidth facet keeps the
   // LAST-LOADED main-drawer open/width on disk instead of the latest live
@@ -526,6 +529,16 @@ function buildPersistedBlob(model: LayoutModel, resolve: (key: TabKey) => string
   const lastWidth = lastPrimary?.width
   const frozenOpen = typeof lastOpen === 'boolean' ? lastOpen : basePrimary.open
   const frozenWidth = typeof lastWidth === 'number' ? lastWidth : basePrimary.width
+  // Keep the in-memory slot of the live mode in step with what this blob
+  // writes to disk. Mode transitions (OS enable/disable, Single/Dual) read
+  // the in-memory slots; without this they held the page-load copy, so an OS
+  // round trip restored — and then re-saved — a layout from before every
+  // folder/divider/order edit made since the page loaded (Round 2 R2-1).
+  if (os) {
+    if (isDual) setOsDualLayoutSlot(base)
+    else setOsSingleLayoutSlot(base)
+  } else if (isDual) setDualLayoutSlot(base)
+  else setSingleLayoutSlot(base)
   return {
     ...base,
     primary: {
@@ -557,6 +570,16 @@ function refreshDualProfileAfterExplicitMove(
   if (!getSettings().secondSidebarEnabled) return null
   const movedTargets = new Map<TabKey, Side>()
   for (const intent of intents) {
+    if (intent.t === 'setOrganization') {
+      // Configure Tabs' "Other drawer" and organization drags move tabs by
+      // rewriting the organization. Treat a side change there like an
+      // explicit move, so emptying the second drawer this way also refreshes
+      // the dual profile (otherwise an older profile with second-drawer tabs
+      // survives and a later mode restore resurrects it).
+      for (const key of before.secondary) if (after.primary.includes(key)) movedTargets.set(key, 'primary')
+      for (const key of before.primary) if (after.secondary.includes(key)) movedTargets.set(key, 'secondary')
+      continue
+    }
     if (intent.t !== 'move') continue
     const from = sideOfKey(before, intent.key)
     const to = sideOfKey(after, intent.key)
@@ -618,7 +641,7 @@ function refreshDualProfileAfterExplicitMove(
   const layout = serializeModelToLayout(after, resolve, _version)
   const profile: LegacyLayout = os
     ? layout
-    : { ...layout, closedTabIds: [], menuHiddenTabIds: [] }
+    : { ...layout, closedTabIds: [], menuHiddenTabIds: [], closeHidden: [], ...(layout.leafState ? { leafState: { ...layout.leafState, closed: [], menuHidden: [] } } : {}) }
   if (os) setOsDualLayoutSlot(profile)
   else setDualLayoutSlot(profile)
   return null
@@ -1013,13 +1036,15 @@ export async function captureMainMirrorMoveChrome(
  * S2 content re-assert after a move to the secondary drawer: the host
  * drifts its panel content to the first remaining tab after a container
  * remount, and reconcile can no longer detect that drift through
- * diffActive (the world's isActiveInPrimary is model-derived). Re-click
- * the CURRENT model primary active's host button — after the move intent
- * commits, applyMove has already adopted the replacement for active-tab
- * moves; for non-active moves this re-clicks the unchanged active (the
- * old reassertId behavior). No-op without a model primary active or when
- * it still points at the tab that just moved. Callers gate on
- * target === 'secondary'.
+ * diffActive (the world's isActiveInPrimary is model-derived). Activate
+ * the CURRENT model primary active through host-navigation (which handles
+ * foldered/aria-hidden host anchors), then run the mirror activation tail
+ * with open:false so a React-remounted host panelContent is re-parked without
+ * changing the drawer's open state. After the move intent commits,
+ * applyMove has already adopted the replacement for active-tab moves; for
+ * non-active moves this reasserts the unchanged active. No-op without a
+ * model primary active or when it still points at the tab that just moved.
+ * Callers gate on target === 'secondary'.
  */
 export async function applyMainMirrorMoveChrome(
   chrome: MainMirrorMoveChrome,
@@ -1034,22 +1059,57 @@ export async function applyMainMirrorMoveChrome(
   const id = host.resolve(key)
   if (!id || id === liveId) return
 
-  // Scope the lookup to the MAIN sidebar via findMainTabButton. A global
-  // document.querySelector('button[data-tab-id]') can match a Canvas
-  // secondary button (which also carries data-tab-id) when the host's
-  // main button is hidden or untagged — for extension tabs the host button
-  // has no data-tab-id until the tagger runs, so the global query would
-  // find the secondary button and activate the tab in the WRONG drawer.
-  // Dynamic import avoids the dispatch → buttons → secondary → dispatch
-  // circular dep.
+  // Scope lookup to the MAIN sidebar: a global data-tab-id query can match
+  // the Canvas secondary button and activate the tab in the wrong drawer.
+  // Dynamic imports avoid dispatch → tabs/buttons → sidebar/secondary →
+  // dispatch and host-navigation → dispatch cycles.
   const { findMainTabButton } = await import('../tabs/buttons')
+  if (_model?.active.primary !== key) return // a newer user selection won
   const btn = findMainTabButton(id) as HTMLElement | null
+  const title = btn?.getAttribute('title') || btn?.getAttribute('aria-label') || undefined
+  const diagnosticTag = `move:${liveId}->${id}:${Date.now()}`
+  const buttonState = btn
+    ? {
+        connected: btn.isConnected,
+        tabId: btn.getAttribute('data-tab-id'),
+        title,
+        ariaHidden: btn.getAttribute('aria-hidden'),
+        className: String(btn.className ?? '').slice(0, 120),
+        display: btn.style?.display ?? '',
+      }
+    : null
+  let navigationResult: boolean | null = null
   if (btn && btn.isConnected) {
     dlog(`[tabmove] apply chrome: re-asserting model active content (${id})`)
-    try { btn.click() } catch { /* host may throw during teardown */ }
+    dlog(`[tabmove] main-content navigation ${JSON.stringify({ diagnosticTag, key, button: buttonState })}`)
+    try {
+      const { navigateHostTab } = await import('../tabs/host-navigation')
+      if (_model?.active.primary !== key) return // don't steal a later selection
+      navigationResult = navigateHostTab(id, btn)
+    } catch (err) {
+      dlog(`[tabmove] main-content navigation threw ${JSON.stringify({ diagnosticTag, error: String(err) })}`)
+    }
   } else {
     dlog('[tabmove] apply chrome: re-assert button not found in main sidebar', { id })
   }
+  dlog(`[tabmove] main-content navigation result ${JSON.stringify({ diagnosticTag, id, navigationResult })}`)
+
+  // Placement can make Lumiverse replace its panelContent after the host
+  // activation, sometimes after the next frame (extension roots). Re-park
+  // through that window without a second navigation or a drawer open.
+  // open:false preserves the persisted drawer state. A newer primary
+  // selection or a teardown aborts the follow-up.
+  try {
+    const { onMainMirrorTabActivated } = await import('../sidebar/main-mirror-drawer')
+    if (_model?.active.primary === key) {
+      const generation = currentLifecycleGeneration()
+      onMainMirrorTabActivated(title, {
+        open: false,
+        diagnosticTag,
+        stillSelected: () => isLifecycleCurrent(generation) && _model?.active.primary === key,
+      })
+    }
+  } catch { /* mirror may be tearing down */ }
 }
 
 // ---------------------------------------------------------------------------

@@ -3,12 +3,16 @@
 //
 // Renders as a fixed overlay with a two-column layout. Left/right column
 // mapping depends on the main drawer side (leftColumnIsSecondary). Edits
-// auto-commit immediately (toggle hide, swap side, drag-end). Cancel closes
-// without rollback. Done closes when clean (or flushes residual dirty first).
+// auto-commit immediately (toggle hide, swap side, drag-end). Cancel commits
+// the draft the modal opened with, undoing the session's edits (N3); a drawer
+// mode switch made from the footer resets that point. Done closes when clean
+// (or flushes residual dirty first).
 //
 // Styled to match host Lumiverse ConfigureDrawerTabsModal within the
 // structural deltas of dual-drawer columns + draft footer.
 
+import { ConfigureOrganization, ORGANIZATION_EDITOR_CSS } from './configure-organization'
+import { itemId, referenceId, references, relocateOrganizationItem, type Organization, type OrganizationItem } from '../core/organization'
 import { h, render } from 'preact'
 import { useEffect, useCallback, useRef } from 'preact/hooks'
 import {
@@ -29,6 +33,7 @@ import {
   type DrawerSide,
 } from './configure-model'
 import { getFullCatalog, filterCatalogToLive, type CatalogTab } from './configure-catalog'
+import { insertionIndexFromMidpoints } from './configure-drop-target'
 import { BUILTIN_ICON_SVGS } from './builtin-icons'
 import {
   getCanvasHiddenTabIds,
@@ -56,6 +61,8 @@ let _modalContainer: HTMLElement | null = null
 let _openInProgress = false
 let _draftRef: ConfigureDraft | null = null
 let _baseSnapshotRef: BaseSnapshot | null = null
+/** N3: the draft as the modal opened (or as a mode switch rebuilt it). */
+let _openDraftRef: ConfigureDraft | null = null
 /**
  * Bumped whenever open/refresh installs a new live draft+base. Successful
  * auto-commits only rebase base when the epoch is unchanged — so a mid-flight
@@ -66,6 +73,14 @@ let _baseEpoch = 0
 // ── Drag state (module-level, no re-render during drag) ──
 let _dragTabId: string | null = null
 let _dragFromSide: 'primary' | 'secondary' | null = null
+/** Non-null only while ConfigureOrganization owns the active pointer drag. */
+let _organizationDragId: string | null = null
+let _organizationDropTargetKey: string | null = null
+let _organizationFolderDwell: ReturnType<typeof setTimeout> | null = null
+let _organizationFolderDwellId: string | null = null
+let _organizationFlipGeneration = 0
+const _organizationFlipTokens = new WeakMap<HTMLElement, number>()
+let _tabFlipGeneration = 0
 let _dragActive = false
 let _dragOverlay: HTMLElement | null = null
 let _dragOffsetX = 0
@@ -76,8 +91,11 @@ let _lastDropTarget: { side: 'primary' | 'secondary'; index: number } | null = n
 let _flipRects: Map<string, DOMRect> | null = null
 let _dragMoveHandler: ((e: PointerEvent) => void) | null = null
 let _dragUpHandler: ((e: PointerEvent) => void) | null = null
+/** One frame at a time for overlay motion and its hit-test. */
+let _dragRafId: number | null = null
 /** In-flight drop-settle timeout (transitionend fallback). */
 let _settleTimer: ReturnType<typeof setTimeout> | null = null
+let _settleCompletion: (() => void) | null = null
 /** True while overlay eases into its drop slot after pointerup. */
 let _settling = false
 let _commitPromise: Promise<CommitResult> | null = null
@@ -284,7 +302,15 @@ function injectModalStyles(): void {
       flex-direction: column;
       gap: 4px;
     }
+    .canvas-configure-tabs-section-heading {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
     .canvas-configure-tabs-section-title {
+      min-width: 0;
       margin: 0;
       font-size: calc(12px * var(--lumiverse-font-scale, 1));
       font-weight: 700;
@@ -332,14 +358,13 @@ function injectModalStyles(): void {
       color: var(--lumiverse-text, #eee);
       font-family: var(--lumiverse-font-family, sans-serif);
       opacity: 1;
-      will-change: left, top;
+      will-change: transform;
       cursor: grabbing;
     }
     /* Drop settle: floating clone eases into its destination row slot (matches live tab-list DnD). */
     .canvas-configure-tabs-overlay-clone.canvas-configure-tabs-overlay-settling {
       transition:
-        left ${SETTLE_DURATION_MS}ms cubic-bezier(0.25, 1, 0.5, 1),
-        top ${SETTLE_DURATION_MS}ms cubic-bezier(0.25, 1, 0.5, 1),
+        transform ${SETTLE_DURATION_MS}ms cubic-bezier(0.25, 1, 0.5, 1),
         box-shadow ${SETTLE_DURATION_MS}ms ease,
         opacity ${SETTLE_DURATION_MS}ms ease !important;
       box-shadow: 0 2px 8px -2px rgba(0, 0, 0, 0.35);
@@ -367,7 +392,7 @@ function injectModalStyles(): void {
        row reads as absent; dimming keeps the disabled cue. Core rows are
        never hidden, so .row-locked keeps its tinted background. */
     .canvas-configure-tabs-row.row-hidden {
-      background: transparent;
+      background: var(--lumiverse-bg, #1a1a2e);
       opacity: 0.6;
     }
     /* Invisible slot holder while the floating clone is the visible row
@@ -639,6 +664,7 @@ function injectModalStyles(): void {
       }
     }
   `
+  style.textContent += ORGANIZATION_EDITOR_CSS
   document.head.appendChild(style)
 }
 
@@ -662,6 +688,10 @@ function detachDragListeners(): void {
 }
 
 function cancelOverlaySettle(): void {
+  if (_settleCompletion) {
+    _settleCompletion()
+    return
+  }
   if (_settleTimer !== null) {
     clearTimeout(_settleTimer)
     _settleTimer = null
@@ -688,20 +718,20 @@ function resolveConfigureSettleDestination(tabId: string | null): { left: number
 }
 
 /**
- * Animate the floating overlay into its drop slot (same timing as live DnD).
- * Uses left/top (configure overlay position model), not translate3d.
+ * Animate the floating overlay into its drop slot. Position it with a
+ * compositor transform, matching Canvas 2.0's live drawer drag.
  */
 function animateOverlaySettle(destLeft: number, destTop: number): Promise<void> {
   const overlay = _dragOverlay
   if (!overlay) return Promise.resolve()
 
-  const curLeft = parseFloat(overlay.style.left) || 0
-  const curTop = parseFloat(overlay.style.top) || 0
+  const current = overlay.style.transform.match(/translate3d\((-?[\d.]+)px,\s*(-?[\d.]+)px/)
+  const curLeft = current ? Number(current[1]) : 0
+  const curTop = current ? Number(current[2]) : 0
   const dx = destLeft - curLeft
   const dy = destTop - curTop
   if (Math.hypot(dx, dy) < SETTLE_MIN_DISTANCE_PX) {
-    overlay.style.left = `${destLeft}px`
-    overlay.style.top = `${destTop}px`
+    overlay.style.transform = `translate3d(${destLeft}px, ${destTop}px, 0)`
     return Promise.resolve()
   }
 
@@ -710,6 +740,7 @@ function animateOverlaySettle(destLeft: number, destTop: number): Promise<void> 
     const finish = () => {
       if (done) return
       done = true
+      _settleCompletion = null
       overlay.removeEventListener('transitionend', onEnd)
       if (_settleTimer !== null) {
         clearTimeout(_settleTimer)
@@ -719,24 +750,24 @@ function animateOverlaySettle(destLeft: number, destTop: number): Promise<void> 
     }
     const onEnd = (e: TransitionEvent) => {
       if (e.target !== overlay) return
-      // left and top both transition; complete on either once.
-      if (e.propertyName && e.propertyName !== 'left' && e.propertyName !== 'top') return
+      if (e.propertyName && e.propertyName !== 'transform') return
       finish()
     }
 
     _settling = true
+    _settleCompletion = finish
     overlay.addEventListener('transitionend', onEnd)
     overlay.classList.add('canvas-configure-tabs-overlay-settling')
     // Ensure the settling class applies before changing position.
     void overlay.offsetWidth
-    overlay.style.left = `${destLeft}px`
-    overlay.style.top = `${destTop}px`
+    overlay.style.transform = `translate3d(${destLeft}px, ${destTop}px, 0)`
     _settleTimer = setTimeout(finish, SETTLE_DURATION_MS + 40)
   })
 }
 
 function cloneConfigureDraft(d: ConfigureDraft): ConfigureDraft {
   return {
+    ...(d.organization ? { organization: d.organization } : {}),
     drawerSide: d.drawerSide,
     primaryIds: [...d.primaryIds],
     secondaryIds: [...d.secondaryIds],
@@ -750,6 +781,10 @@ function cloneConfigureDraft(d: ConfigureDraft): ConfigureDraft {
 function clearDragState(): void {
   cancelOverlaySettle()
   stopAutoScroll()
+  if (_dragRafId !== null) {
+    cancelAnimationFrame(_dragRafId)
+    _dragRafId = null
+  }
   if (_dragOverlay) {
     _dragOverlay.remove()
     _dragOverlay = null
@@ -762,13 +797,26 @@ function clearDragState(): void {
         ;(r as HTMLElement).style.transition = ''
       }
     }
+    for (const el of document.querySelectorAll<HTMLElement>('[data-organization-drag-id]')) {
+      if (el.getAttribute('data-organization-drag-id') !== _dragTabId) continue
+      el.classList.remove('canvas-organization-dragging')
+      el.style.transform = ''
+      el.style.transition = ''
+    }
   }
+  if (_organizationFolderDwell !== null) {
+    clearTimeout(_organizationFolderDwell)
+    _organizationFolderDwell = null
+  }
+  _organizationFolderDwellId = null
   detachDragListeners()
   _dragActive = false
   _lastDropTarget = null
   _flipRects = null
   _dragTabId = null
   _dragFromSide = null
+  _organizationDragId = null
+  _organizationDropTargetKey = null
   _dragDraftSnapshot = null
   _settling = false
   document.body.style.userSelect = ''
@@ -901,7 +949,8 @@ function autoScrollFrame(): void {
   container.scrollTop += dir * speed
   // The list scrolled under the pointer — re-run the hit-test so the drop
   // placeholder follows the scroll.
-  runHitTestAndReorder(_lastPointerX, _lastPointerY)
+  if (_organizationDragId) runOrganizationDragHitTest(_lastPointerX, _lastPointerY)
+  else runHitTestAndReorder(_lastPointerX, _lastPointerY)
   // Re-evaluate edges (pointer is now relatively further from the edge) and
   // schedule the next frame when still in the zone.
   updateAutoScroll(_lastPointerX, _lastPointerY)
@@ -919,6 +968,26 @@ function runHitTestAndReorder(x: number, y: number): void {
   if (prev && prev.side === target_.side && prev.index === target_.index) return
   _lastDropTarget = target_
   performDragMove(_dragTabId, target_.side, target_.index)
+}
+
+/** Move the float immediately; coalesce layout reads and preview rendering. */
+function positionConfigureDragOverlay(x: number, y: number): void {
+  _lastPointerX = x
+  _lastPointerY = y
+  if (_dragOverlay) {
+    _dragOverlay.style.transform = `translate3d(${x - _dragOffsetX}px, ${y - _dragOffsetY}px, 0)`
+  }
+}
+
+function scheduleConfigureDragFrame(): void {
+  if (_dragRafId !== null) return
+  _dragRafId = requestAnimationFrame(() => {
+    _dragRafId = null
+    if (!_dragActive || _settling) return
+    updateAutoScroll(_lastPointerX, _lastPointerY)
+    if (_organizationDragId) runOrganizationDragHitTest(_lastPointerX, _lastPointerY)
+    else runHitTestAndReorder(_lastPointerX, _lastPointerY)
+  })
 }
 
 /**
@@ -939,8 +1008,16 @@ function snapshotFLIPRects(): Map<string, DOMRect> {
  * Do not re-measure after invert — that cancels the animation.
  */
 function applyFLIP(prevRects: Map<string, DOMRect>, excludeTabId: string | null): void {
+  // Rebase each reorder from the captured visible positions. Repeated pointer
+  // moves can arrive before the prior 200 ms transition ends.
+  const generation = ++_tabFlipGeneration
   const animated: HTMLElement[] = []
   const rows = document.querySelectorAll('.canvas-configure-tabs-row')
+  for (const el of rows) {
+    const node = el as HTMLElement
+    node.style.removeProperty('transition')
+    node.style.removeProperty('transform')
+  }
   for (const el of rows) {
     const id = el.getAttribute('data-tab-id')
     if (!id || id === excludeTabId || !prevRects.has(id)) continue
@@ -957,16 +1034,272 @@ function applyFLIP(prevRects: Map<string, DOMRect>, excludeTabId: string | null)
   // Force layout so the invert sticks before we animate
   void document.body.offsetHeight
   requestAnimationFrame(() => {
+    if (generation !== _tabFlipGeneration) return
     for (const node of animated) {
       node.style.transition = 'transform 200ms cubic-bezier(0.25, 1, 0.5, 1)'
       node.style.transform = ''
     }
     setTimeout(() => {
+      if (generation !== _tabFlipGeneration) return
       for (const node of animated) {
         node.style.transition = ''
       }
     }, 220)
   })
+}
+
+/** Snapshot every visible organization representative for Configure Tabs FLIP. */
+function snapshotOrganizationFLIPRects(): Map<string, DOMRect> {
+  const rects = new Map<string, DOMRect>()
+  for (const el of document.querySelectorAll<HTMLElement>('[data-organization-drag-id]')) {
+    const id = el.getAttribute('data-organization-drag-id')
+    if (id) rects.set(id, el.getBoundingClientRect())
+  }
+  return rects
+}
+
+/** Animate organization rows with the same quick ease used by Canvas 2.0. */
+function applyOrganizationFLIP(prevRects: Map<string, DOMRect>, excludeId: string): void {
+  // A drag can cross several insertion zones before the prior 200 ms FLIP
+  // completes. Rebase from the captured on-screen rects instead of stacking
+  // a second transform on top of the first one.
+  const generation = ++_organizationFlipGeneration
+  const current = Array.from(document.querySelectorAll<HTMLElement>('[data-organization-drag-id]'))
+  for (const node of current) {
+    node.style.removeProperty('transition')
+    node.style.removeProperty('transform')
+    _organizationFlipTokens.delete(node)
+  }
+  const nextRects = new Map<string, DOMRect>()
+  for (const el of current) {
+    const id = el.getAttribute('data-organization-drag-id')
+    if (id) nextRects.set(id, el.getBoundingClientRect())
+  }
+  const animated: HTMLElement[] = []
+  for (const node of current) {
+    const id = node.getAttribute('data-organization-drag-id')
+    if (!id || id === excludeId || !prevRects.has(id)) continue
+    const prev = prevRects.get(id)!, curr = nextRects.get(id)!
+    const dx = prev.left - curr.left, dy = prev.top - curr.top
+    if (Math.abs(dx) <= 0.5 && Math.abs(dy) <= 0.5) continue
+    // A folder moves its descendants with it. Animating both the container
+    // and its children would double the apparent movement.
+    let parent = node.parentElement?.closest<HTMLElement>('[data-organization-drag-id]') ?? null
+    let carriedByMovingFolder = false
+    while (parent) {
+      const parentId = parent.getAttribute('data-organization-drag-id')
+      const before = parentId ? prevRects.get(parentId) : null
+      const after = parentId ? nextRects.get(parentId) : null
+      if (before && after && (Math.abs(before.left - after.left) > 0.5 || Math.abs(before.top - after.top) > 0.5)) {
+        carriedByMovingFolder = true
+        break
+      }
+      parent = parent.parentElement?.closest<HTMLElement>('[data-organization-drag-id]') ?? null
+    }
+    if (carriedByMovingFolder) continue
+    node.style.transition = 'none'
+    node.style.transform = `translate(${dx}px, ${dy}px)`
+    animated.push(node)
+  }
+  if (!animated.length) return
+  void document.body.offsetHeight
+  requestAnimationFrame(() => {
+    // A faster subsequent preview owns the current layout. Ignore an older
+    // queued animation frame instead of letting it overwrite its transforms.
+    if (generation !== _organizationFlipGeneration) return
+    for (const node of animated) {
+      _organizationFlipTokens.set(node, generation)
+      node.style.transition = 'transform 200ms cubic-bezier(0.25, 1, 0.5, 1)'
+      node.style.transform = ''
+      setTimeout(() => {
+        if (_organizationFlipTokens.get(node) !== generation) return
+        node.style.transition = ''
+        _organizationFlipTokens.delete(node)
+      }, 220)
+    }
+  })
+}
+
+function organizationDragSurface(id: string): HTMLElement | null {
+  const item = Array.from(document.querySelectorAll<HTMLElement>('[data-organization-drag-id]'))
+    .find(el => el.getAttribute('data-organization-drag-id') === id)
+  if (!item) return null
+  // The folder's children remain in the placeholder, while its compact header
+  // follows the pointer. Tabs use their complete visible card.
+  if (item.getAttribute('data-organization-drag-kind') === 'folder' || item.getAttribute('data-organization-drag-kind') === 'divider') {
+    return item.querySelector<HTMLElement>('.canvas-organization-row')
+  }
+  return item
+}
+
+function createOrganizationDragOverlay(id: string): HTMLElement | null {
+  const source = organizationDragSurface(id)
+  const item = Array.from(document.querySelectorAll<HTMLElement>('[data-organization-drag-id]'))
+    .find(el => el.getAttribute('data-organization-drag-id') === id)
+  if (!source || !item) return null
+  const overlay = source.cloneNode(true) as HTMLElement
+  // Keep the source layout classes so organization cards retain their exact
+  // internal spacing while floating. The tab source is already hidden for the
+  // placeholder, so remove that state from the visible clone explicitly.
+  overlay.classList.remove('canvas-organization-dragging')
+  overlay.classList.add('canvas-configure-tabs-overlay-clone')
+  const rect = source.getBoundingClientRect()
+  overlay.style.width = `${rect.width}px`
+  overlay.style.height = `${rect.height}px`
+  overlay.style.left = '0px'
+  overlay.style.top = '0px'
+  overlay.style.transform = `translate3d(${rect.left}px, ${rect.top}px, 0)`
+  // Keep the clone inert and out of all organization hit-tests/settle lookup.
+  for (const el of [overlay, ...Array.from(overlay.querySelectorAll<HTMLElement>('*'))]) {
+    el.removeAttribute('data-organization-ref')
+    el.removeAttribute('data-organization-drag-id')
+    el.removeAttribute('data-organization-parent')
+    el.removeAttribute('data-organization-index')
+    el.removeAttribute('data-organization-id')
+    el.removeAttribute('data-tab-id')
+  }
+  for (const control of overlay.querySelectorAll<HTMLElement>('button,input,textarea,select')) control.style.pointerEvents = 'none'
+  document.body.appendChild(overlay)
+  return overlay
+}
+
+function resolveOrganizationSettleDestination(id: string): { left: number; top: number } | null {
+  const item = Array.from(document.querySelectorAll<HTMLElement>('[data-organization-drag-id]'))
+    .find(el => el.getAttribute('data-organization-drag-id') === id)
+  if (!item) return null
+  const rect = item.getBoundingClientRect()
+  return { left: rect.left, top: rect.top }
+}
+
+function organizationLocation(organization: Organization, id: string): { side: ColumnSide; parent?: string; index: number; item: OrganizationItem } | null {
+  for (const side of ['primary', 'secondary'] as const) {
+    const root = organization[side]
+    const rootIndex = root.findIndex(item => itemId(item) === id)
+    if (rootIndex >= 0) return { side, index: rootIndex, item: root[rootIndex]! }
+    for (const folder of root) {
+      if (folder.type !== 'folder') continue
+      const childIndex = folder.children.findIndex(ref => referenceId(ref) === id)
+      if (childIndex >= 0) return { side, parent: folder.id, index: childIndex, item: { type: 'tab', ...folder.children[childIndex]! } }
+    }
+  }
+  return null
+}
+
+function configureDraftWithOrganization(organization: Organization): ConfigureDraft | null {
+  if (!_draftRef) return null
+  const host = getHost()
+  const ids = (side: ColumnSide) => references(organization[side]).flatMap(ref => ref.key && host?.resolve(ref.key) && host.findKey(host.resolve(ref.key)!) ? [host.resolve(ref.key)!] : [])
+  const primaryIds = ids('primary'), secondaryIds = ids('secondary')
+  const allIds = [...primaryIds, ...secondaryIds]
+  return { ..._draftRef, organization, primaryIds, secondaryIds,
+    builtinOrder: allIds.filter(id => _catalogRef.find(tab => tab.id === id)?.kind === 'builtin'),
+    extensionOrder: allIds.filter(id => _catalogRef.find(tab => tab.id === id)?.kind !== 'builtin') }
+}
+
+function installOrganizationPreview(organization: Organization): void {
+  const next = configureDraftWithOrganization(organization)
+  if (!next) return
+  _draftRef = next
+  renderModal(next, _catalogRef, null, false)
+}
+
+function runOrganizationDragHitTest(x: number, y: number): void {
+  const id = _organizationDragId
+  const organization = _draftRef?.organization
+  if (!id || !_dragActive || !organization || _settling) return
+  // Match Canvas 2.0 Configure Tabs: use the pointer and sibling midpoints,
+  // not elementFromPoint as the insertion rule. The latter returns the list
+  // itself in the gaps between rows, which used to turn every gap crossing
+  // into an append-to-end move.
+  const hitX = x
+  const hitY = y
+  const pointed = document.elementFromPoint(hitX, hitY)
+  const list = pointed?.closest<HTMLElement>('.canvas-configure-tabs-list[data-side]')
+  const side = list?.getAttribute('data-side') as ColumnSide | null
+  if (!list || (side !== 'primary' && side !== 'secondary')) return
+
+  const source = organizationLocation(organization, id)
+  if (!source) return
+  const hit = pointed?.closest<HTMLElement>('[data-organization-ref]')
+  const hitId = hit?.getAttribute('data-organization-ref')
+  const folderContainer = !hit
+    ? pointed?.closest<HTMLElement>('.canvas-organization-container[data-organization-id][data-organization-drag-kind="folder"]')
+    : null
+  const parent = hit?.getAttribute('data-organization-parent')
+    || folderContainer?.getAttribute('data-organization-id')
+    || undefined
+  let destination: { side: 'primary' | 'secondary'; index: number; folder?: string }
+  let dwellFolder: string | null = null
+  if (hitId === id) {
+    // The source slot stays hit-testable while transparent. Treat it as its
+    // current post-removal position so dragging through that slot can leave
+    // it again without sticking.
+    destination = { side: source.side, index: source.index, ...(source.parent ? { folder: source.parent } : {}) }
+  } else {
+    const targetItem = hitId ? organization[side].find(item => itemId(item) === hitId) : undefined
+    const hitRect = hit?.getBoundingClientRect()
+    const fraction = hitRect?.height ? (hitY - hitRect.top) / hitRect.height : 0.5
+    if (!parent && targetItem?.type === 'folder' && source.item.type === 'tab' && fraction >= 0.3 && fraction <= 0.7) {
+      const children = targetItem.children.filter(ref => referenceId(ref) !== id)
+      destination = { side, index: children.length, folder: targetItem.id }
+      dwellFolder = targetItem.id
+    } else {
+      let siblings: OrganizationItem[]
+      if (parent) {
+        const folder = organization[side].find(item => item.type === 'folder' && item.id === parent)
+        siblings = folder?.type === 'folder' ? folder.children.map((ref): OrganizationItem => ({ type: 'tab', ...ref })) : []
+      } else siblings = [...organization[side]]
+      const filtered = siblings.filter(item => itemId(item) !== id)
+      const dragNodes = Array.from(list.querySelectorAll<HTMLElement>('[data-organization-drag-id]'))
+      const rowRects = filtered.flatMap(item => {
+        const node = dragNodes.find(el => el.getAttribute('data-organization-drag-id') === itemId(item))
+        if (!node) return []
+        const rect = node.getBoundingClientRect()
+        return [{ top: rect.top, height: rect.height }]
+      })
+      const index = insertionIndexFromMidpoints(rowRects, hitY)
+      destination = { side, index, ...(parent ? { folder: parent } : {}) }
+    }
+  }
+
+  if (_organizationFolderDwell !== null && _organizationFolderDwellId !== dwellFolder) {
+    clearTimeout(_organizationFolderDwell)
+    _organizationFolderDwell = null
+    _organizationFolderDwellId = null
+  }
+  if (dwellFolder && _organizationFolderDwell === null) {
+    const folderId = dwellFolder
+    _organizationFolderDwellId = folderId
+    const folderNode = Array.from(list.querySelectorAll<HTMLElement>('[data-organization-id]')).find(el => el.getAttribute('data-organization-id') === folderId)
+    const disclosure = folderNode?.querySelector<HTMLButtonElement>('.canvas-organization-disclosure[aria-expanded="false"]')
+    if (disclosure) _organizationFolderDwell = setTimeout(() => {
+      _organizationFolderDwell = null
+      _organizationFolderDwellId = null
+      if (_organizationDragId !== id || !_dragActive) return
+      disclosure.click()
+      requestAnimationFrame(() => runOrganizationDragHitTest(_lastPointerX, _lastPointerY))
+    }, 650)
+  }
+
+  const key = `${destination.side}|${destination.folder ?? ''}|${destination.index}`
+  if (_organizationDropTargetKey === key) return
+  _organizationDropTargetKey = key
+  const nextOrganization = relocateOrganizationPreview(organization, id, destination)
+  if (!nextOrganization) return
+  const prevRects = snapshotOrganizationFLIPRects()
+  installOrganizationPreview(nextOrganization)
+  applyOrganizationFLIP(prevRects, id)
+  const active = Array.from(document.querySelectorAll<HTMLElement>('[data-organization-drag-id]'))
+    .find(el => el.getAttribute('data-organization-drag-id') === id)
+  active?.classList.add('canvas-organization-dragging')
+}
+
+function relocateOrganizationPreview(organization: Organization, id: string, destination: { side: ColumnSide; index: number; folder?: string }): Organization | null {
+  const source = organizationLocation(organization, id)
+  if (!source) return null
+  if (source.side === destination.side && source.parent === destination.folder && source.index === destination.index) return null
+  const next = relocateOrganizationItem(organization, id, destination.side, destination.index, destination.folder)
+  return next === organization ? null : next
 }
 
 /**
@@ -978,8 +1311,9 @@ function createDragOverlay(sourceRow: HTMLElement): HTMLElement {
   const rect = sourceRow.getBoundingClientRect()
   overlay.style.width = rect.width + 'px'
   overlay.style.height = rect.height + 'px'
-  overlay.style.left = rect.left + 'px'
-  overlay.style.top = rect.top + 'px'
+  overlay.style.left = '0px'
+  overlay.style.top = '0px'
+  overlay.style.transform = `translate3d(${rect.left}px, ${rect.top}px, 0)`
   // Remove interactive elements from clone
   const toggle = overlay.querySelector('.canvas-configure-tabs-toggle')
   if (toggle) (toggle as HTMLElement).style.pointerEvents = 'none'
@@ -1195,7 +1529,10 @@ interface ModalProps {
   onSwapSide: () => void
   onToggleHide: (tabId: string, hidden: boolean) => void
   onToggleSecondDrawer: () => void
+  /** Cancel button: undo this session's edits, then close (N3). */
   onCancel: () => void
+  /** Escape, backdrop and the close button: keep the edits and close. */
+  onClose: () => void
   onDone: () => void
 }
 
@@ -1205,7 +1542,7 @@ function ConfigureTabsModalInner(props: ModalProps) {
     commitError, committing,
     secondDrawerEnabled,
     onSwapSide, onToggleHide, onToggleSecondDrawer,
-    onCancel, onDone,
+    onCancel, onClose, onDone,
   } = props
 
   const leftIsSecondaryVal = leftColumnIsSecondary(draft.drawerSide)
@@ -1219,12 +1556,12 @@ function ConfigureTabsModalInner(props: ModalProps) {
   // Ref-based latest values for document-level Escape handler
   const committingRef = useRef(committing)
   committingRef.current = committing
-  const cancelRef = useRef(onCancel)
-  cancelRef.current = onCancel
+  const cancelRef = useRef(onClose)
+  cancelRef.current = onClose
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
         if (_dragActive || _dragTabId) {
           // Mid-drag (before release): revert draft. During settle after
           // release, keep placement — release already means commit intent.
@@ -1282,20 +1619,17 @@ function ConfigureTabsModalInner(props: ModalProps) {
         }
       }
 
-      if (_dragOverlay) {
-        _dragOverlay.style.left = `${ev.clientX - _dragOffsetX}px`
-        _dragOverlay.style.top = `${ev.clientY - _dragOffsetY}px`
-      }
-
-      // Track the pointer for auto-scroll frames, then hit-test for a drop
-      // target (fromSide always resolved from live draft inside performDragMove).
-      _lastPointerX = ev.clientX
-      _lastPointerY = ev.clientY
-      updateAutoScroll(ev.clientX, ev.clientY)
-      runHitTestAndReorder(ev.clientX, ev.clientY)
+      // Overlay motion stays immediate and compositor-driven. DOM reads,
+      // auto-scroll checks, and preview rendering are coalesced to one frame.
+      positionConfigureDragOverlay(ev.clientX, ev.clientY)
+      scheduleConfigureDragFrame()
     }
 
-    const onUp = async (_ev: PointerEvent) => {
+    const onUp = async (upEvent: PointerEvent) => {
+      if (_dragActive) {
+        positionConfigureDragOverlay(upEvent.clientX, upEvent.clientY)
+        runHitTestAndReorder(upEvent.clientX, upEvent.clientY)
+      }
       // Stop tracking pointer + auto-scroll; keep overlay + placeholder for
       // settle anim.
       detachDragListeners()
@@ -1318,7 +1652,97 @@ function ConfigureTabsModalInner(props: ModalProps) {
 
     _dragMoveHandler = onMove
     _dragUpHandler = onUp
-    document.addEventListener('pointermove', onMove, { passive: true })
+    document.addEventListener('pointermove', onMove, { passive: false })
+    document.addEventListener('pointerup', onUp)
+    document.addEventListener('pointercancel', onUp)
+  }, [])
+
+  /** Canvas 2.0 pointer drag path, extended to organization tabs and containers. */
+  const handleOrganizationPointerDown = useCallback((e: PointerEvent, id: string, side: ColumnSide) => {
+    if (e.button !== 0 || _settling || _dragTabId) return
+    e.preventDefault()
+
+    _dragTabId = id
+    _organizationDragId = id
+    _dragFromSide = side
+    _dragActive = false
+    _dragStartX = e.clientX
+    _dragStartY = e.clientY
+    _lastDropTarget = null
+    _organizationDropTargetKey = null
+    _dragDraftSnapshot = _draftRef ? cloneConfigureDraft(_draftRef) : null
+
+    const onMove = (ev: PointerEvent) => {
+      if (_settling) return
+      const distance = Math.hypot(ev.clientX - _dragStartX, ev.clientY - _dragStartY)
+      if (!_dragActive) {
+        if (distance < 4) return
+        _dragActive = true
+        document.body.style.userSelect = 'none'
+        document.body.style.cursor = 'grabbing'
+        const source = Array.from(document.querySelectorAll<HTMLElement>('[data-organization-drag-id]'))
+          .find(el => el.getAttribute('data-organization-drag-id') === id)
+        const surface = organizationDragSurface(id)
+        if (!source || !surface) return
+        const rect = surface.getBoundingClientRect()
+        _dragOffsetX = ev.clientX - rect.left
+        _dragOffsetY = ev.clientY - rect.top
+        source.classList.add('canvas-organization-dragging')
+        _dragOverlay = createOrganizationDragOverlay(id)
+      }
+
+      positionConfigureDragOverlay(ev.clientX, ev.clientY)
+      scheduleConfigureDragFrame()
+    }
+
+    const onUp = async (upEvent: PointerEvent) => {
+      if (_dragActive) {
+        positionConfigureDragOverlay(upEvent.clientX, upEvent.clientY)
+        runOrganizationDragHitTest(upEvent.clientX, upEvent.clientY)
+      }
+      detachDragListeners()
+      stopAutoScroll()
+      if (!_dragActive) {
+        clearDragState()
+        return
+      }
+      if (_organizationFolderDwell !== null) {
+        clearTimeout(_organizationFolderDwell)
+        _organizationFolderDwell = null
+      }
+      _organizationFolderDwellId = null
+      // Pointer release is the commit intent. Escape during the settle keeps it.
+      _dragDraftSnapshot = null
+      try {
+        const dragId = _organizationDragId
+        if (_dragOverlay && dragId) {
+          const location = _draftRef?.organization ? organizationLocation(_draftRef.organization, dragId) : null
+          if (location?.parent) {
+            const folder = Array.from(document.querySelectorAll<HTMLElement>('[data-organization-id]'))
+              .find(el => el.getAttribute('data-organization-id') === location.parent)
+            const disclosure = folder?.querySelector<HTMLButtonElement>('.canvas-organization-disclosure[aria-expanded="false"]')
+            if (disclosure) {
+              const previousRects = snapshotOrganizationFLIPRects()
+              disclosure.click()
+              await new Promise<void>(resolve => requestAnimationFrame(() => resolve()))
+              if (_organizationDragId !== dragId) return
+              applyOrganizationFLIP(previousRects, dragId)
+              Array.from(document.querySelectorAll<HTMLElement>('[data-organization-drag-id]'))
+                .find(el => el.getAttribute('data-organization-drag-id') === dragId)?.classList.add('canvas-organization-dragging')
+            }
+          }
+          const destination = resolveOrganizationSettleDestination(dragId)
+          if (destination) await animateOverlaySettle(destination.left, destination.top)
+        }
+      } finally {
+        clearDragState()
+        void autoCommit()
+      }
+    }
+
+    _dragMoveHandler = onMove
+    _dragUpHandler = onUp
+    document.addEventListener('pointermove', onMove, { passive: false })
     document.addEventListener('pointerup', onUp)
     document.addEventListener('pointercancel', onUp)
   }, [])
@@ -1430,17 +1854,23 @@ function ConfigureTabsModalInner(props: ModalProps) {
     ? 'Tabs shown in the left sidebar drawer.'
     : 'Tabs shown in the right sidebar drawer.'
 
-  const renderColumnHeader = (title: string, desc: string) => (
+  const renderColumnHeader = (title: string, desc: string, actions?: h.JSX.Element) => (
     <div class="canvas-configure-tabs-section-header">
-      <h3 class="canvas-configure-tabs-section-title">{title}</h3>
+      <div class="canvas-configure-tabs-section-heading">
+        <h3 class="canvas-configure-tabs-section-title">{title}</h3>
+        {actions}
+      </div>
       <p class="canvas-configure-tabs-section-desc">{desc}</p>
     </div>
   )
 
-  const renderColumn = (tabs: CatalogTab[], side: ColumnSide, sectionHeader: h.JSX.Element) => (
+  const renderColumn = (tabs: CatalogTab[], side: ColumnSide, title: string, desc: string) => (
     <div class="canvas-configure-tabs-column">
-      {sectionHeader}
-      <div
+      {draft.organization ? <ConfigureOrganization organization={draft.organization} side={side} tabs={catalog} renderTab={renderTabRow} renderHeader={actions => renderColumnHeader(title, desc, actions)} onConfigureDragStart={handleOrganizationPointerDown} onChange={organization => {
+        const next = configureDraftWithOrganization(organization)
+        if (!next) return
+        _draftRef = next; renderModal(next, _catalogRef, null, false); void autoCommit()
+      }}/> : <>{renderColumnHeader(title, desc)}<div
         class="canvas-configure-tabs-list"
         data-side={side}
       >
@@ -1449,7 +1879,7 @@ function ConfigureTabsModalInner(props: ModalProps) {
         ) : (
           tabs.map((tab, i) => renderTabRow(tab, i, side))
         )}
-      </div>
+      </div></>}
     </div>
   )
 
@@ -1457,25 +1887,21 @@ function ConfigureTabsModalInner(props: ModalProps) {
   const leftColumn = renderColumn(
     leftIsSecondaryVal ? secondaryTabs : primaryTabs,
     leftIsSecondaryVal ? 'secondary' : 'primary',
-    renderColumnHeader(
-      leftIsSecondaryVal ? 'Second Drawer Tabs' : 'Main Drawer Tabs',
-      leftIsSecondaryVal ? secondaryDesc : primaryDesc,
-    ),
+    leftIsSecondaryVal ? 'Second Drawer Tabs' : 'Main Drawer Tabs',
+    leftIsSecondaryVal ? secondaryDesc : primaryDesc,
   )
   const rightColumn = renderColumn(
     leftIsSecondaryVal ? primaryTabs : secondaryTabs,
     leftIsSecondaryVal ? 'primary' : 'secondary',
-    renderColumnHeader(
-      leftIsSecondaryVal ? 'Main Drawer Tabs' : 'Second Drawer Tabs',
-      leftIsSecondaryVal ? primaryDesc : secondaryDesc,
-    ),
+    leftIsSecondaryVal ? 'Main Drawer Tabs' : 'Second Drawer Tabs',
+    leftIsSecondaryVal ? primaryDesc : secondaryDesc,
   )
 
   return (
     <div
       class="canvas-configure-tabs-overlay"
       onClick={(e) => {
-        if (e.target === e.currentTarget) onCancel()
+        if (e.target === e.currentTarget) onClose()
       }}
     >
       <div class="canvas-configure-tabs-dialog" onClick={(e) => e.stopPropagation()}>
@@ -1489,7 +1915,7 @@ function ConfigureTabsModalInner(props: ModalProps) {
                 class="canvas-configure-tabs-close"
                 type="button"
                 title="Close"
-                onClick={() => onCancel()}
+                onClick={() => onClose()}
                 onPointerDown={(e) => e.stopPropagation()}
               >
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -1515,7 +1941,8 @@ function ConfigureTabsModalInner(props: ModalProps) {
             {renderColumn(
               primaryTabs,
               'primary',
-              renderColumnHeader('Drawer Tabs', 'Tabs in the sidebar drawer.'),
+              'Drawer Tabs',
+              'Tabs in the sidebar drawer.',
             )}
           </div>
         )}
@@ -1619,7 +2046,7 @@ function buildLiveDraftAndBase(): {
       const out: string[] = []
       for (const key of keys) {
         const id = resolveId(key)
-        if (id) out.push(id)
+        if (id && (!model.organization || host.findKey(id))) out.push(id)
       }
       return out
     }
@@ -1637,7 +2064,7 @@ function buildLiveDraftAndBase(): {
     // Align both sides to the live strips — post-S2 the strips are model
     // renderings (mirror strip + secondary strip), so this is a no-op in
     // steady state and only protects mid-transition DOM.
-    const draft = alignDraftToLiveVisibleOrder(
+    const draft = model.organization ? { ...draftFromModel, primaryIds: modelPrimaryIds, secondaryIds: modelSecondaryIds, organization: model.organization } : alignDraftToLiveVisibleOrder(
       draftFromModel,
       readLivePrimaryTabIds(),
       readLiveSecondaryTabIds(),
@@ -1702,9 +2129,10 @@ function buildLiveDraftAndBase(): {
  * Open the Configure Tabs modal.
  * Builds the initial draft from current host state and renders the Preact component.
  */
-export async function openConfigureTabsModal(): Promise<void> {
+export async function openConfigureTabsModal(focusItemId?: string): Promise<void> {
   if (typeof document === 'undefined') return
   if (_openInProgress) return
+  if (focusItemId) setTimeout(() => document.dispatchEvent(new CustomEvent('canvas:configure-organization-focus', { detail: focusItemId })), 50)
   _openInProgress = true
   try {
     if (getSettings().unhideVanillaTabs) {
@@ -1728,6 +2156,7 @@ export async function openConfigureTabsModal(): Promise<void> {
 
     const { draft, base, catalog } = buildLiveDraftAndBase()
     _draftRef = draft
+    _openDraftRef = draft
     _baseSnapshotRef = base
     _baseEpoch++
     dlog('[configure-modal] open (draft built from live)')
@@ -1755,6 +2184,9 @@ export function refreshConfigureDraftFromLive(): void {
   if (!_modalContainer) return
   const { draft, base, catalog } = buildLiveDraftAndBase()
   _draftRef = draft
+  // The mode switch is not undone by Cancel, so its result is the new
+  // rollback point.
+  _openDraftRef = draft
   _baseSnapshotRef = base
   _baseEpoch++
   dlog('[configure-modal] refresh from live (draft rebuilt)')
@@ -1863,7 +2295,27 @@ function renderModal(
           dwarn('[configure-modal] second-drawer-mode import failed:', err)
         })
       }}
-      onCancel={() => {
+      onClose={() => { closeConfigureTabsModal() }}
+      onCancel={async () => {
+        // N3: Cancel undoes this session's edits. Let in-flight edits land
+        // first, then commit the draft the modal opened with.
+        const openDraft = _openDraftRef
+        if (!_draftRef || !_baseSnapshotRef || !openDraft) { closeConfigureTabsModal(); return }
+        renderModal(_draftRef, catalog, null, true)
+        try {
+          await flushConfigureCommits()
+        } catch (err) {
+          dwarn('[configure-modal] Cancel flush failed:', err)
+        }
+        if (!_baseSnapshotRef || _openDraftRef !== openDraft) { closeConfigureTabsModal(); return }
+        if (isDraftDirty(openDraft, _baseSnapshotRef)) {
+          _draftRef = openDraft
+          const result: CommitResult = await commitDraftToOwnedModel(openDraft)
+          if (!result.ok) {
+            if (!result.superseded && _draftRef) renderModal(_draftRef, catalog, result.error, false)
+            return
+          }
+        }
         closeConfigureTabsModal()
       }}
       onDone={async () => {
@@ -1907,6 +2359,7 @@ function unmountModal(): void {
   _modalContainer.remove()
   _modalContainer = null
   _draftRef = null
+  _openDraftRef = null
   _baseSnapshotRef = null
   clearDragState()
   // Restore body scroll

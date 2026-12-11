@@ -373,6 +373,17 @@ export function startContextMenuListener(): void {
   const docCtxCapture = (e: Event) => {
     const evt = e as MouseEvent
 
+    // A touch long press opens the Canvas menu right under the finger. The
+    // browser's own long-press contextmenu (fired after Canvas's 450ms timer,
+    // and moved by touch adjustment onto nearby text like "Configure tabs")
+    // can then land on the menu itself. It must not close the menu it just
+    // opened, nor select its text or show the native menu.
+    if ((evt.target as Element | null)?.closest?.('.canvas-tab-context-menu')) {
+      evt.preventDefault()
+      evt.stopPropagation()
+      return
+    }
+
     // Close any open Canvas context menu (from secondary sidebar).
     hideAssignmentMenu()
 
@@ -382,7 +393,7 @@ export function startContextMenuListener(): void {
     // document listeners from firing.
     const target = evt.target as HTMLElement
     const tabBtn = target?.closest?.('button[title]') as HTMLElement | null
-    if (!tabBtn) { _pendingTabInfo = null; return }
+    if (!tabBtn || tabBtn.hasAttribute('data-canvas-organization') || String(tabBtn.className).includes('folderTabBtn')) { _pendingTabInfo = null; return }
 
     // Skip the Settings button (in .sidebarBottom, not a real tab).
     // Both built-in tabs and extension tabs get the move option.
@@ -456,7 +467,14 @@ export function startContextMenuListener(): void {
     if (menu && t && menu.contains(t)) return
     hideAssignmentMenu()
   }
-  const docScroll = () => hideAssignmentMenu()
+  // The menu scrolls itself when taller than the viewport (M6); only an
+  // outside scroll closes it.
+  const docScroll = (e: Event) => {
+    const t = e.target as Node | null
+    const menu = document.querySelector('.canvas-tab-context-menu')
+    if (menu && t && menu.contains(t)) return
+    hideAssignmentMenu()
+  }
   const docKey = (e: KeyboardEvent) => {
     if (e.key === 'Escape') hideAssignmentMenu()
   }

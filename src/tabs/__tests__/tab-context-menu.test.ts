@@ -183,6 +183,7 @@ mock.module('../../debug/log', () => ({
   dlog: () => {},
   dwarn: () => {},
   setDebug: () => {},
+  isDebug: () => false,
 }))
 
 // Mock features/registry to avoid loading sidebar/secondary.tsx etc.

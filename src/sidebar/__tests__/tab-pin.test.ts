@@ -210,7 +210,7 @@ import {
 import { setMainDrawerSideOverride } from '../../store'
 import { hydrateSettings } from '../../settings/state'
 
-const SAFE_TOP = 'env(safe-area-inset-top, 0px)'
+const SAFE_TOP = 'var(--app-interactive-safe-top, env(safe-area-inset-top, 0px))'
 const SAFE_BOTTOM = 'env(safe-area-inset-bottom, 0px)'
 const STUB_SECONDARY_TAB = 'stub-secondary-tab'
 

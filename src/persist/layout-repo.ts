@@ -1,5 +1,6 @@
 import type { LoadResult } from './result'
 import { bootStep, bootWarn } from '../debug/boot-diag'
+import { SESSION_ID, getLayoutRev, setLayoutRev, isSessionStale, markSessionStale } from './session-sync'
 
 // Boot-load resilience: the layout/settings requests travel over the host
 // WebSocket, and BOTH ends drop messages silently while not ready — the
@@ -35,7 +36,9 @@ interface BackendCtx {
 
 let _ctx: BackendCtx | null = null
 let _armed = false
-let _saveCounter = 0
+// Start each page at a random offset so two tabs of the same account cannot
+// mistake each other's SAVE_*_RESULT acks for their own (both used to start at 1).
+let _saveCounter = Math.floor(Math.random() * 1_000_000_000)
 const _pendingSaves = new Map<number, { resolve: (r: LoadResult<void>) => void; reject: (err: unknown) => void; timer: ReturnType<typeof setTimeout> }>()
 
 export function setLayoutRepoBackendCtx(ctx: BackendCtx | null): void { _ctx = ctx }
@@ -97,6 +100,7 @@ export function loadLayoutFromDisk(): Promise<LoadResult<any>> {
         if (result && typeof result === 'object' &&
             (result.status === 'ok' || result.status === 'empty' || result.status === 'error')) {
           bootStep(`layout-load-resolved`, `attempt ${attempts} after ${Date.now() - startedAt}ms (${result.status})`)
+          setLayoutRev(payload.rev)
           resolve(result as LoadResult<any>)
         } else {
           resolve({ status: 'error', reason: 'malformed response' })
@@ -132,6 +136,8 @@ export function saveLayoutToDisk(layout: any): Promise<LoadResult<void>> {
   const ctx = _ctx
   if (!ctx) return Promise.resolve({ status: 'error', reason: 'no backend' })
   if (!_armed) return Promise.resolve({ status: 'error', reason: 'not armed' })
+  // Another page changed the layout: writing ours would erase its change.
+  if (isSessionStale()) return Promise.resolve({ status: 'error', reason: 'stale session' })
   const id = ++_saveCounter
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -141,7 +147,11 @@ export function saveLayoutToDisk(layout: any): Promise<LoadResult<void>> {
       }
     }, 5000)
     _pendingSaves.set(id, { resolve, reject, timer })
-    ctx.sendToBackend({ type: 'SAVE_LAYOUT', layout, saveId: id })
+    const baseRev = getLayoutRev()
+    ctx.sendToBackend({
+      type: 'SAVE_LAYOUT', layout, saveId: id, sessionId: SESSION_ID,
+      ...(baseRev !== null ? { baseRev } : {}),
+    })
   })
 }
 
@@ -167,11 +177,22 @@ export function bindLayoutSaveResultBridge(): () => void {
   if (!ctx) return () => {}
   return ctx.onBackendMessage((payload: any) => {
     if (!payload || payload.type !== 'SAVE_LAYOUT_RESULT') return
+    // Replies go to every open page of the account, and each page counts its
+    // save ids from 1, so another page's result can carry one of our ids.
+    // Adopting its revision (or its conflict) would undo R2-5's protection.
+    if (typeof payload.sessionId === 'string' && payload.sessionId !== SESSION_ID) return
     const saveId = typeof payload.saveId === 'number' ? payload.saveId : 0
     const result = payload.result
+    if (!_pendingSaves.has(saveId)) return
+    if (result && typeof result === 'object' && result.status === 'conflict') {
+      markSessionStale('save refused')
+      __resolveLayoutSave(saveId, { status: 'error', reason: 'conflict' })
+      return
+    }
     if (result && typeof result === 'object' &&
         (result.status === 'ok' || result.status === 'error')) {
-      __resolveLayoutSave(saveId, result as LoadResult<void>)
+      if (result.status === 'ok') setLayoutRev(result.rev)
+      __resolveLayoutSave(saveId, result.status === 'ok' ? { status: 'ok', data: undefined } : result as LoadResult<void>)
     }
   })
 }

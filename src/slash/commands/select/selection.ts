@@ -57,7 +57,9 @@ import { readIndexInChat } from './extract'
 import { dwarn } from '../../../debug/log'
 
 const SELECTOR_SELECT_TOGGLE = 'button[class*="toolbarBtn"]'
-const SELECTOR_MESSAGE_ROW = '[data-component="BubbleMessage"]'
+// Both chat display modes share the row contract (metaPill `#N`, onClick
+// toggle in select mode, `selected` class). Minimal is the host default.
+export const SELECTOR_MESSAGE_ROW = '[data-component="BubbleMessage"], [data-component="MinimalMessage"]'
 const SELECT_MODE_ATTR = 'data-select-mode'
 
 /** Result of a `selectByVisualIndices` call. */

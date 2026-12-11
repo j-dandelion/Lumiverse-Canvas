@@ -87,6 +87,17 @@ describe('layout-repo save result propagation', () => {
     if (r.status !== 'ok') throw new Error('not ok')
   })
 
+  test('L5b: a result for another page with the same saveId is ignored', async () => {
+    bindLayoutSaveResultBridge()
+    const p = saveLayoutToDisk({ x: 1 })
+    const mine = backend.sent[0]
+    const saveId = mine.saveId as number
+    backend.emit({ type: 'SAVE_LAYOUT_RESULT', saveId, sessionId: 'other-page', result: { status: 'conflict', rev: 'x' } })
+    backend.emit({ type: 'SAVE_LAYOUT_RESULT', saveId, sessionId: mine.sessionId, result: { status: 'ok', rev: 'r1' } })
+    const r = await p
+    if (r.status !== 'ok') throw new Error(`expected own ok, got ${JSON.stringify(r)}`)
+  })
+
   test('L6: bindLayoutSaveResultBridge ignores unrelated messages', async () => {
     bindLayoutSaveResultBridge()
     const p = saveLayoutToDisk({ x: 1 })

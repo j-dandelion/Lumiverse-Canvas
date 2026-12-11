@@ -15,6 +15,7 @@
 // No-op on mobile: mobile CSS forces column layout + bottom border via
 // !important, so inline-style overrides are invisible there.
 
+import { SAFE_TOP } from '../dom/safe-area'
 import { getMainDrawerSide } from '../store'
 import { getMainDrawer, getMainSidebar, getMainPanel } from '../dom/lumiverse'
 import {
@@ -69,7 +70,6 @@ const PIN_Z_INDEX = '10000'
 /** Horizontal dual mode: the secondary host is a transparent overlay that
  *  must paint above the main host's full-width strip surface. */
 const PIN_Z_INDEX_SECONDARY = '10001'
-const SAFE_TOP = 'env(safe-area-inset-top, 0px)'
 const SAFE_BOTTOM = 'env(safe-area-inset-bottom, 0px)'
 const SAFE_LEFT = 'env(safe-area-inset-left, 0px)'
 const SAFE_RIGHT = 'env(safe-area-inset-right, 0px)'

@@ -250,8 +250,14 @@ function sleep(ms: number): Promise<void> {
   const result = await loadSettingsFromDisk()
   assertEqual(result.status, 'ok', '17c: partial settings load is ok')
   armSettingsRepo()
+  // R2-5: an unchanged save sends nothing; a changed one names its keys so
+  // the backend merges them over the file instead of replacing it.
   saveSettingsToDisk({ debugMode: true })
+  assertEqual(ctx._saves().length, 0, '17c: unchanged settings are not re-sent')
+  saveSettingsToDisk({ debugMode: false, chatReflow: true })
   assert(ctx._saves().length > 0, '17c: partial settings can be persisted')
+  const sent = ctx._saves()[0] as { changedKeys?: string[] }
+  assertEqual(JSON.stringify(sent.changedKeys), JSON.stringify(['debugMode', 'chatReflow']), '17c: save names only the changed keys')
 }
 
 // --- 17d: missing settings file is empty, not an error ---

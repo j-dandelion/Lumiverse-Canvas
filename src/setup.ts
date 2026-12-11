@@ -31,6 +31,7 @@
 // persistTabAssignments setting was removed — secondary tab assignments
 // (+ activeTabId) are always saved and restored.
 
+import { sweepCanvasDom } from './lifecycle/dom-sweep'
 import type { SpindleFrontendContext } from 'lumiverse-spindle-types'
 import { clearSettingsPanelContext, mountSettingsPanel } from './settings/panel'
 import { getBackendCtx, setBackendCtx, CANVAS_VERSION } from './persist/backend-ctx'
@@ -38,6 +39,7 @@ import { startTrackCheck } from './compat/track-warning'
 import { applyMainDrawer } from './layout/main-restore'
 import { flushPendingSaves, cancelLayoutSave, cancelLoadSavedLayout } from './persist/layout-load'
 import { loadLayoutFromDisk, armLayoutRepo, setLayoutRepoBackendCtx, disarmLayoutRepo, bindLayoutSaveResultBridge } from './persist/layout-repo'
+import { bindSessionSync } from './persist/session-sync'
 import { loadSettingsFromDisk, armSettingsRepo, setSettingsRepoBackendCtx, disarmSettingsRepo, bindSettingsSaveResultBridge } from './persist/settings-repo'
 import {
   setHostBridgeContext,
@@ -52,6 +54,7 @@ import {
 import { FEATURES, alwaysCleanups } from './features/registry'
 import { cancelModeReveal } from './settings/mode-reveal'
 import { registerCleanup, cleanupAll } from './sidebar/cleanup'
+import { returnHiddenTabsToHost, startHostHiddenAdoption } from './tabs/adopt-host-hidden'
 import { startMainDrawerPersistence, stopMainDrawerPersistence, beginMainDrawerRestoreGuard, unsuppressMainDrawer } from './sidebar/main-persist'
 import { isMobileViewport, startMobileExclusion } from './sidebar/mobile-exclusion'
 import { startSideChangeWatcher } from './sidebar/drawer-sync'
@@ -114,7 +117,8 @@ export function setup(ctx: SpindleFrontendContext) {
   // its matching backend ack (or error). Tear down on cleanup.
   const unsubLayoutSaveResults = bindLayoutSaveResultBridge()
   const unsubSettingsSaveResults = bindSettingsSaveResultBridge()
-  registerCleanup(() => { unsubLayoutSaveResults(); unsubSettingsSaveResults() })
+  const unsubSessionSync = bindSessionSync()
+  registerCleanup(() => { unsubLayoutSaveResults(); unsubSettingsSaveResults(); unsubSessionSync() })
   // Warn when this Canvas build runs against the other Lumiverse branch.
   registerCleanup(startTrackCheck(ctx))
   // Host never assigns window.spindle — wire the setup context so
@@ -161,6 +165,11 @@ export function setup(ctx: SpindleFrontendContext) {
   // hydrated layout instead of inheriting the disabled session's set.
   // Registered here so cleanupAll (teardown AND next-boot's stale-instance
   // sweep) clears it before hydrate re-seeds.
+  // Give Lumiverse back the tabs Canvas hides before the list is reset, so
+  // turning Canvas off does not reveal them (adopt-host-hidden.ts).
+  registerCleanup(() => returnHiddenTabsToHost({
+    unhideVanillaTabs: () => !!getSettings().unhideVanillaTabs,
+  }))
   registerCleanup(resetCanvasHiddenTabIds)
   // LUMI-21: the tab-register observer re-arms the hidden-sync debounce
   // DURING teardown (restoreHostContent re-registers host tabs); this
@@ -424,6 +433,11 @@ export function setup(ctx: SpindleFrontendContext) {
     dlog(`drawerObserver.start`)
     drawerObserver.start()
     dlog(`drawerObserver.start done`)
+    // Tabs hidden in Lumiverse before Canvas was on never render a button,
+    // so Canvas could not list them. Move that list into Canvas's own.
+    registerCleanup(startHostHiddenAdoption({
+      unhideVanillaTabs: () => !!getSettings().unhideVanillaTabs,
+    }))
     // Initialize the SecondaryDrawer state machine after DrawerObserver is
     // running. This wires up tab unregistration cleanup and prepares the
     // state machine for assignToSecondary / unassignFromSecondary calls.
@@ -485,7 +499,14 @@ export function setup(ctx: SpindleFrontendContext) {
     // observers and state on extension disable.
     try {
       dlog(`bootstrapFromLayout:start`)
-      bootstrapFromLayout(layout, coreHost, CANVAS_VERSION)
+      const organization = await import('./tabs/native-organization')
+      if (!isCurrent()) return
+      const organizationLayout = organization.adoptNativeOrganization(layout, coreHost)
+      bootstrapFromLayout(organizationLayout, coreHost, CANVAS_VERSION)
+      registerCleanup(organization.keepNativeDisableProjection(coreHost))
+      const folders = await import('./tabs/folder-ui')
+      if (!isCurrent()) return
+      registerCleanup(folders.mountFolders())
       dlog(`bootstrapFromLayout:returned (async reconcile still in flight)`)
       bootStep(`bootstrap gen=${generation}`)
     } catch (bootstrapErr) {
@@ -631,6 +652,9 @@ export function setup(ctx: SpindleFrontendContext) {
     // import() thens) checks the lifecycle and no-ops once this is false.
     endLifecycle(generation)
     cleanupAll()
+    // Catch-all: drop any Canvas sheet, root class or root variable a
+    // feature teardown missed, so a disabled Canvas leaves the host clean.
+    sweepCanvasDom()
     // Keep the load guard active while cleanup tears down observers. This
     // prevents stopMainDrawerPersistence from saving host defaults during
     // hydration; cancel the load before disarming persistence below.

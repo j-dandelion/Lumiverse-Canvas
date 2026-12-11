@@ -52,7 +52,22 @@ In taskbar mode the mirror highlight, header title, and toggle-close decision ar
 
 When a container move (`requestTabLocation ok via=bridge`) remounts the host's drawer content area, the host re-resolves its **panel content** to the first remaining tab while `tabBtnActive` stays on the real active — the main-mirror then shows another tab's content with the wrong header ("content changed to Loom"). The observed world has no panel-content signal, so reconcile can't detect it.
 
-**Rule:** after a move to secondary in taskbar mode, re-assert the user's active tab by re-clicking its host button — the same "re-click forces content settle" pattern as `ensureRestoredPrimaryTab` (the host's "already active" skip leaves the panel stale). Clicking the active tab's button is idempotent.
+Live-verified 2026-11-01: moving the active main tab (Spindle) to the second drawer left the parked `panelContent` empty. Canvas selected Council and `button.click()` returned, but host `drawerTab` stayed `profile` and `tabBtnActive` stayed on Profile for 1.5s. The parked node was already in the shell, so a later re-park had nothing new to attach. A mirror click on the already-selected neighbor only closed the drawer; reopen showed the content.
+
+**Rule:**
+
+- After a move to secondary, reassert the CURRENT model primary through `navigateHostTab`. Foldered `aria-hidden` anchors have no click handler and go through `openDrawer`.
+- A visible `button.click()` that leaves host `drawerTab` unchanged is a no-op, not success. Fall through to `setDrawerTab`. Never use `openDrawer` for that fallback — it forces the host drawer open and can reopen a persisted-closed shell.
+- Then call `onMainMirrorTabActivated(title, { open: false })`. Park immediately, on the next frame, and at 100/500/1500 ms if the live host `panelContent` node changed. Those follow-ups do not navigate and do not open the drawer. A newer model primary, or a torn-down instance, aborts them.
+- Organization commits (`draft.organization` in `commitDraftToOwnedModel`) must use that same tail. Strip drag is disabled while folders are on, so `host.activate` plus `commandDrawerOpen` is not a substitute. Do not `host.activate` the primary again after the tail — a second host click can toggle the selection.
+- Never adopt the host's stale `tabBtnActive` over the model selection.
+- For live diagnosis, the move path supplies a `diagnosticTag`. Debug logs record the navigation result and main/host selection plus the queried, cached, and parked content DOM on those same ticks. These snapshots are read-only. A `navigationResult: true` with `drawerTab` still on the previous tab means the click did not stick.
+
+## 6b. Organization drag parks the live button; do not keep a second tab control
+
+Live-verified 2026-11-01: dragging Lorebook to the second drawer and back left two Lorebook buttons in the main strip. The drag's `parkSource` moves the secondary button into `sidebar-ux-tab-list-main` before `unassignFromSecondary`. That node is `mirror=false` with `data-canvas-organization` set to the tab key. `removeSecondaryTabButton` used to look only in the second drawer, and the main-strip sweep used to keep any node with `data-canvas-organization`. The next render then created a fresh mirror button beside the parked one. The host button in `_tabList` is the normal hidden twin, not the duplicate.
+
+**Rule:** a `button[data-tab-id]` in the main strip that is not `sidebar-ux-main-tab-mirror-btn` is a leftover and must be removed, even if it carries `data-canvas-organization`. That marker protects folder and divider nodes only. Do not remove the mirror button or the host sidebar button.
 
 ## 7. Boot restore placement: the open path's loop is not enough
 
@@ -86,7 +101,7 @@ The loop wraps placement in `setSuppressAutoActivation`, and `finalizeAssignToSe
 
 ## 11. S8 Drawer-location traps (single-writer geometry)
 
-**Mobile mode invariant (LUMI-44):** at ≤600px, Sides must never be the active overall drawer location. Persist the last explicit Top/Bottom choice separately from `drawerLocation`; Sides does not overwrite it. Normalize restored Sides before drawer initialization and again on mobile entry. Seed the memory from legacy Top/Bottom settings, or use Top when no choice exists. Returning to desktop keeps the normalized Top/Bottom mode until Sides is explicitly selected there. This does not affect the separate Start-button position.
+**Mobile mode invariant (LUMI-44):** at ≤600px, Sides must never be the active overall drawer location. Persist the last explicit Top/Bottom choice separately from `drawerLocation`; Sides does not overwrite it. Normalize restored Sides before drawer initialization and again on mobile entry. Seed the memory from legacy Top/Bottom settings, or use Top when no choice exists. Returning to desktop keeps the normalized Top/Bottom mode until Sides is explicitly selected there. That stand-in is in-memory only: settings are shared by every device of the account, so a substituted Sides is always saved as `sides` (`getPersistableSettings`), and only an explicit Top/Bottom pick is persisted. This does not affect the separate Start-button position.
 
 - **One geometry author.** `sidebar/tab-position.ts` owns all strip host/list geometry, zone split, spacers and chrome. `drawer-location.ts` must stay presentation/orchestration only — a second writer is the S1 #7/#8 bug class. Host state lives in `data-strip-axis` / `data-strip-edge` plus `sidebar-ux-side-*`; `applyPinHostChrome`'s `className` assignment is wholesale, so any token not written there is wiped on the next reconcile.
 - **Never `fixed` + `width:100%` on a half-zone list.** A `position: fixed` element's containing block is the viewport; the horizontal list is `position:absolute; inset:0` inside the fixed zone host. The renderer writes inline `flex-direction: column`, `overflow-x: hidden`, `width: 100%` — only `!important` CSS (`HORIZONTAL_STRIP_CSS`) beats it, and `clearPinnedTabListChrome` must clear the full set in both axes while the Sides branch re-asserts column/56px/borders.
@@ -379,3 +394,36 @@ same id was hidden in both places, it is unhidden in Canvas too. Turning the
 option off stops enforcement; it does not restore the old Lumiverse hidden
 list. Do not conflate this with `menuHiddenTabIds`, which only controls
 Start-menu listing.
+
+## 33. First drawer-panel open must warm the host chunk (do not mount it)
+
+**Symptom:** with Canvas on, the first click of a built-in tab shows Lumiverse's
+"Loading" row and circular spinner (`[data-drawer-panel-loading]`) for about
+half a second. Switching away and back is instant. Canvas off, the same click
+does not flash.
+
+**Cause:** `ensureRegistryRoot` mounts the panel inside `Suspense`. The fallback
+stays `visibility: hidden` for 180ms, then reveals. The host avoids that by
+calling `preloadDrawerTab` from `useDrawerTabPreload` (pointerenter +100ms,
+pointerdown, focus) before the click mounts the root. Canvas owns the desktop
+surface, so those host buttons are `pointer-events: none`. A mirror
+`button.click()` does not fire `pointerdown`. `setDrawerTab` / `openDrawer` do
+not preload. The chunk import then starts in the same turn as the mount and
+outlives the 180ms grace. The registry root and the loaded module are cached,
+so the second visit is instant.
+
+**Rule:** warm through `tabs/host-preload.ts`. It relays the host button's
+React `onPointerDown` / `onPointerEnter` / `onFocus` (and the leave/blur
+cancels) from the fiber. Do not `dispatchEvent` a pointerdown (strip drag and
+the long-press menu see it). Do not call `getBuiltInTabRoot` or
+`ensureRegistryRoot` to warm — that mounts the panel and starts its data
+reads. Bind the five intent listeners on mirror, secondary, and Start-menu
+buttons (Start must not stamp `data-tab-id`). Call `preloadHostDrawerTab`
+before `navigateHostTab`'s click and store writes, and before the mirror / OS
+early return. An aria-hidden folder anchor has no preload props; if every
+host button for that id is an anchor, the relay no-ops. Do not paper over a
+remaining flash by hiding `DrawerPanelLoading`.
+
+**Live-verified** (common strip, after `f1557f1`): the first open of a built-in
+no longer flashes `DrawerPanelLoading`. The folder-anchor gap above was not
+part of that check.

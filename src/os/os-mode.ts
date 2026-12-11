@@ -327,10 +327,26 @@ export function osEntrySlotHasTabs(): boolean {
  * the current drawer mode) carries tabs. Shape-only — see osEntrySlotHasTabs.
  */
 export function osExitSlotHasTabs(): boolean {
-  const slot = getSettings().secondSidebarEnabled
-    ? getDualLayoutSlot()
-    : getSingleLayoutSlot()
-  return layoutHasTabs(slot)
+  return layoutHasTabs(exitNonOsSlot().slot)
+}
+
+/**
+ * The non-OS slot an OS-mode EXIT restores. Dual mode restores `dualLayout`
+ * only when it really holds second-drawer tabs: while the second drawer is
+ * empty, every non-OS save lands in `singleLayout` (dispatch
+ * buildPersistedBlob keys the slot on model shape), so `dualLayout` is an
+ * older profile and restoring it would throw away folders, dividers and
+ * order changes made since (Round 2 R2-1). Same rule as boot recovery
+ * (layout/mode-recovery.ts planModeRecovery).
+ */
+function exitNonOsSlot(): { slot: LegacyLayout | null; mode: 'dual' | 'single' } {
+  if (getSettings().secondSidebarEnabled) {
+    const dual = getDualLayoutSlot() as LegacyLayout | null
+    if (dual && Array.isArray(dual.detachedTabs) && dual.detachedTabs.length > 0) {
+      return { slot: dual, mode: 'dual' }
+    }
+  }
+  return { slot: (getSingleLayoutSlot() as LegacyLayout | null) ?? null, mode: 'single' }
 }
 
 /**
@@ -456,8 +472,7 @@ async function runOsDisable(): Promise<void> {
       // (`secondSidebarEnabled` is unchanged by an OS toggle — the mode the
       // user will land in). Empty/missing slot → nothing to restore (first
       // enable + immediate disable: the live state IS the non-OS state).
-      const dual = getSettings().secondSidebarEnabled
-      const slot = dual ? getDualLayoutSlot() : getSingleLayoutSlot()
+      const { slot, mode } = exitNonOsSlot()
       const host = getHost()
       const hasTabs = !!slot && ((slot.detachedTabs?.length ?? 0) > 0 || (slot.tabOrder?.length ?? 0) > 0)
       if (slot && host && hasTabs) {
@@ -465,7 +480,7 @@ async function runOsDisable(): Promise<void> {
         if (!result.ok) {
           dwarn(`[os] disable restore partial: ${result.reason ?? 'unknown'}`)
         } else {
-          dlog('[os] disable: non-OS slot restored', { mode: dual ? 'dual' : 'single' })
+          dlog('[os] disable: non-OS slot restored', { mode })
         }
       }
       // Invariant: OS mode off ⇒ model.closed empty. A successful slot restore

@@ -108,11 +108,9 @@ export function makeNewChatCommand(): SlashCommandDef {
 
       newChatButton.click()
 
-      // Step 4: Wait for React to commit the state change and re-render
-      await new Promise((resolve) => requestAnimationFrame(resolve))
-      await new Promise((resolve) => requestAnimationFrame(resolve))
-
-      ctx.toast('success', 'New chat started')
+      // No success toast: Lumiverse first asks to confirm (or to pick a
+      // greeting) and shows its own progress, so a chat has not started yet
+      // here, and may never start if the person cancels.
     },
   }
 }

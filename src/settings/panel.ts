@@ -115,7 +115,7 @@ const SHADOWS_DESKTOP_HINT =
 const SHADOWS_MOBILE_HINT =
   'Draws a soft shadow along the inner edge of open drawers on phone-sized screens (600px or narrower), so they stand out from the page behind them.'
 const CHAT_REFLOW_HINT =
-  'Nudges the chat column over by the width of any open drawer, so the conversation stays centered and no drawer covers it.'
+  'Smoothly slides the chat column over by the width of any open drawer, so the conversation stays centered and no drawer covers it. Stays in sync with Lumiverse\'s "Center chat when the sidebar is open": turning this on turns that on, and turning this off puts it back how it was. Turning the Lumiverse setting off turns this off too, and turning it back on restores this.'
 const WELCOME_REFLOW_HINT =
   'Nudges the landing page over by the width of any open drawer, so your recent chats stay centered and no drawer covers them.'
 const SLASH_HINT =
@@ -757,7 +757,13 @@ function buildSettingsPanelDOM(): { root: HTMLElement; refresh: () => void } {
     // so a slower earlier click cannot overwrite a later one's write.
     const seq = ++selectModeSeq
     void (async () => {
-      if (mode === effectiveMode()) {
+      // Top/Bottom force the Taskbar chrome on, so its tile already shows
+      // selected there. Clicking it is still a deliberate choice for Sides:
+      // record it, or switching back to Sides restores the old pick.
+      const prefs = getSettings().sidesChromePrefs
+      const taskbarForSides = mode === 'taskbar' && isHorizontalStrip()
+        && !(prefs?.taskbarMode && prefs?.moveControlsToOuterEdge)
+      if (mode === effectiveMode() && !taskbarForSides) {
         if (mode !== 'vanilla') return
         // Stale taskbarMode with the outer-edge toggle off derives as Vanilla;
         // clicking Vanilla must still clear it or re-enabling the edge
@@ -803,7 +809,16 @@ function buildSettingsPanelDOM(): { root: HTMLElement; refresh: () => void } {
         if (wasOs) setOsConfigureWillRestore(willRestore)
         // One combined patch: the sidesChromePrefs record branch runs before
         // the OS-disable restore, so the explicit taskbar pair survives.
-        setSettings({ osMode: false, taskbarMode: true, moveControlsToOuterEdge: true })
+        setSettings({
+          osMode: false,
+          taskbarMode: true,
+          moveControlsToOuterEdge: true,
+          // On Top/Bottom the record branch in setSettings only runs on
+          // Sides, so carry the explicit pick for the Sides restore here.
+          ...(isHorizontalStrip()
+            ? { sidesChromePrefs: { taskbarMode: true, moveControlsToOuterEdge: true } }
+            : {}),
+        })
         return
       }
       // Vanilla: auto-return a Top/Bottom layout to Sides (D5) and clear all
@@ -855,6 +870,8 @@ function buildSettingsPanelDOM(): { root: HTMLElement; refresh: () => void } {
     ],
     getSettings().drawerLocation,
     (v) => setSettings({ drawerLocation: v }),
+    // On a phone, Top can show as a stand-in for a saved Sides.
+    { reselect: true },
   )
   drawerLocation.root.setAttribute('aria-label', 'Drawer layout')
   const drawerLocationRow = appendRow(drawers.group, buildSettingRow({
@@ -969,6 +986,8 @@ function buildSettingsPanelDOM(): { root: HTMLElement; refresh: () => void } {
     ],
     displayChromeSide(getSettings().optionsButtonLocation, safeMainSide()),
     (v) => setSettings({ optionsButtonLocation: v }),
+    // Unset shows as the main drawer's side; tapping it saves that choice.
+    { reselect: true },
   )
   optionsLocation.root.setAttribute('aria-label', 'Options button location')
   optionsLocation.setDisabled(!isSettingsHydrated())
@@ -988,6 +1007,7 @@ function buildSettingsPanelDOM(): { root: HTMLElement; refresh: () => void } {
     ],
     displayChromeSide(getSettings().startButtonLocation, safeMainSide()),
     (v) => setSettings({ startButtonLocation: v }),
+    { reselect: true },
   )
   startLocation.root.setAttribute('aria-label', 'Start button location')
   const startLocationRow = appendRow(drawers.group, buildSettingRow({
@@ -1073,7 +1093,7 @@ function buildSettingsPanelDOM(): { root: HTMLElement; refresh: () => void } {
     (v) => setSettings({ chatReflow: v })
   )
   appendRow(layout.group, buildSettingRow({
-    label: 'Center the chat in the visible area',
+    label: 'Smoother chat centering',
     hint: CHAT_REFLOW_HINT,
     control: chat.btn,
   }))

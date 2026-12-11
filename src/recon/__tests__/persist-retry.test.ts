@@ -35,7 +35,7 @@
 import { mock } from 'bun:test'
 
 mock.module('../../features/registry', () => ({ FEATURES: [] }))
-mock.module('../../debug/log', () => ({ dlog: () => {}, dwarn: () => {}, setDebug: () => {} }))
+mock.module('../../debug/log', () => ({ dlog: () => {}, dwarn: () => {}, setDebug: () => {}, isDebug: () => false }))
 
 let passed = 0
 let failed = 0

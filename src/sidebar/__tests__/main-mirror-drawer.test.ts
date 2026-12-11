@@ -521,6 +521,58 @@ export {}
   setFakeHostContent(null)
 }
 
+// --- E5: a panelContent node that appears after activation is parked on a
+// later tick without opening. A selection change aborts that follow-up. ---
+{
+  const prevTimeout = globalThis.setTimeout
+  const queued: Array<() => void> = []
+  ;(globalThis as any).setTimeout = (fn: Function) => {
+    queued.push(() => { fn() })
+    return queued.length as any
+  }
+  try {
+    __resetMainMirrorForTest()
+    ;(globalThis as any).window.innerWidth = 1200
+    const fake1 = new StubElement()
+    fake1.className = 'drawer_panelContent_stub'
+    setFakeHostContent(fake1)
+    applyMainMirrorDrawer(true)
+    assert(!isCanvasMainOpen(), 'E5 setup: shell mounted closed')
+    const slot = fake1.parentElement
+    assert(!!slot && slot !== fakePanelHolder, 'E5 setup: fake1 parked')
+
+    queued.length = 0
+    let selected = true
+    onMainMirrorTabActivated('Theme', { open: false, stillSelected: () => selected })
+    const fake2 = new StubElement()
+    fake2.className = 'drawer_panelContent_late'
+    setFakeHostContent(fake2)
+    assert(slot!.children.includes(fake1), 'E5: immediate park does not see the later node')
+    assert(queued.length > 0, 'E5: follow-up ticks were armed')
+    for (const fn of queued) fn()
+    assert(slot!.children.includes(fake2), 'E5: later tick parked the replacement node')
+    assert(!slot!.children.includes(fake1), 'E5: stale node evicted')
+    assert(!isCanvasMainOpen(), 'E5: follow-up park does not open a closed drawer')
+
+    queued.length = 0
+    selected = true
+    onMainMirrorTabActivated('Theme', { open: false, stillSelected: () => selected })
+    const fake3 = new StubElement()
+    fake3.className = 'drawer_panelContent_after_selection'
+    setFakeHostContent(fake3)
+    selected = false
+    for (const fn of queued) fn()
+    assert(!slot!.children.includes(fake3), 'E5b: selection change aborts the follow-up park')
+    assert(!isCanvasMainOpen(), 'E5b: aborted follow-up does not open')
+
+    applyMainMirrorDrawer(false)
+    setFakeHostContent(null)
+  } finally {
+    ;(globalThis as any).setTimeout = prevTimeout
+    __resetMainMirrorForTest()
+  }
+}
+
 // --- S5: shell open/close dispatches setDrawer(primary) through the real
 //     dispatch → the owned model carries SHELL truth (close persists). ---
 {

@@ -68,3 +68,6 @@ main().catch((e) => {
   console.error(e)
   process.exit(1)
 })
+
+// Module scope: keeps this file's top-level names out of the global script scope.
+export {}

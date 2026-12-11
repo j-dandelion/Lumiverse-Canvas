@@ -222,8 +222,20 @@ export interface CanvasSettings {
   drawerShadowsMobile?: boolean
 
   // --- Chat ---
-  /** Center the chat column in the visible area (set --canvas-chat-ml/mr). */
+  /** "Smoother chat centering": center the chat column in the visible area
+   *  with animated margins (--sidebar-ux-chat-ml/mr). Kept in two-way sync
+   *  with Lumiverse's `centerChatWithSidebar` (src/chat/host-center-sync.ts). */
   chatReflow?: boolean
+
+  /** Internal bookkeeping: Lumiverse's `centerChatWithSidebar` value from
+   *  before `chatReflow` was last turned on, restored when it is turned off.
+   *  `null` = nothing to restore. */
+  hostCenterChatBeforeReflow?: boolean | null
+
+  /** Internal bookkeeping: `chatReflow` from before Lumiverse's
+   *  `centerChatWithSidebar` was last turned off, restored when the host
+   *  setting is turned back on. `null` = nothing to restore. */
+  chatReflowBeforeHostCenterOff?: boolean | null
 
   /** Center the Welcome (Landing) screen in the visible area (set
    *  --sidebar-ux-welcome-ml/mr on `[data-component="LandingPage"]`). Same
@@ -312,6 +324,8 @@ export const DEFAULT_CANVAS_SETTINGS: Required<CanvasSettings> = {
   drawerShadowsMobile: false,
   // Chat
   chatReflow: true,
+  hostCenterChatBeforeReflow: null,
+  chatReflowBeforeHostCenterOff: null,
   welcomeReflow: true,
   slashCommandsEnabled: true,
   // Layout
@@ -432,6 +446,10 @@ export function normalizeCanvasSettingsFields(
     ) {
       out = { ...out, osChromePrefs: null }
     }
+  }
+  // Cascade 2e': chat-centering sync bookkeeping is boolean or null.
+  for (const key of ['hostCenterChatBeforeReflow', 'chatReflowBeforeHostCenterOff'] as const) {
+    if (typeof out[key] !== 'boolean' && out[key] !== null) out = { ...out, [key]: null }
   }
   // Cascade 2e: osForcedSingleDrawer boolean coercion (corrupt disk value).
   if (typeof (out as { osForcedSingleDrawer?: unknown }).osForcedSingleDrawer !== 'boolean') {

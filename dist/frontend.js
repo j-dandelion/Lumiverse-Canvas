@@ -250,6 +250,10 @@ function normalizeCanvasSettingsFields(s) {
       out = { ...out, osChromePrefs: null };
     }
   }
+  for (const key of ["hostCenterChatBeforeReflow", "chatReflowBeforeHostCenterOff"]) {
+    if (typeof out[key] !== "boolean" && out[key] !== null)
+      out = { ...out, [key]: null };
+  }
   if (typeof out.osForcedSingleDrawer !== "boolean") {
     out = { ...out, osForcedSingleDrawer: false };
   }
@@ -334,6 +338,8 @@ var init_types = __esm(() => {
     drawerShadowsDesktop: true,
     drawerShadowsMobile: false,
     chatReflow: true,
+    hostCenterChatBeforeReflow: null,
+    chatReflowBeforeHostCenterOff: null,
     welcomeReflow: true,
     slashCommandsEnabled: true,
     persistDrawerOpenState: true,
@@ -353,7 +359,7 @@ function getBackendCtx() {
 function setBackendCtx(ctx) {
   _backendCtx = ctx;
 }
-var _backendCtx = null, CANVAS_VERSION = "2.0.2";
+var _backendCtx = null, CANVAS_VERSION = "";
 
 // src/debug/log.ts
 function setDebug(value) {
@@ -364,6 +370,9 @@ function setDebug(value) {
       ctx.sendToBackend({ type: "SET_DEBUG", debug: value });
     }
   }).catch(() => {});
+}
+function isDebug() {
+  return DEBUG;
 }
 function dlog(...args) {
   if (!DEBUG)
@@ -546,6 +555,9 @@ function getMainDrawerWidth() {
 // src/dom/host-bridge.ts
 function setHostBridgeContext(ctx) {
   _setupCtx = ctx;
+}
+function getHostBridgeContext() {
+  return _setupCtx;
 }
 function resolveCtx() {
   if (_setupCtx)
@@ -781,6 +793,168 @@ function createEmptyModel(side = "left") {
 }
 var BUILTIN_PREFIX = "builtin:", EXT_PREFIX = "ext:";
 
+// src/core/organization.ts
+function referenceId(ref) {
+  return ref.key ?? `address:${ref.tabId}`;
+}
+function itemId(item) {
+  return item.type === "tab" ? referenceId(item) : `${item.type}:${item.id}`;
+}
+function references(items) {
+  return items.flatMap((item) => item.type === "tab" ? [item] : item.type === "folder" ? [...item.children] : []);
+}
+function organizationFor(model) {
+  return model.organization ?? { version: 1, primary: model.primary.map((key) => ({ type: "tab", key })), secondary: model.secondary.map((key) => ({ type: "tab", key })) };
+}
+function folderFor(model, side, id) {
+  return organizationFor(model)[side].find((item) => item.type === "folder" && item.id === id) ?? null;
+}
+function folderContaining(model, side, key) {
+  return organizationFor(model)[side].find((item) => item.type === "folder" && item.children.some((ref) => ref.key === key)) ?? null;
+}
+function sanitizeOrganization(raw) {
+  const input = raw && typeof raw === "object" ? raw : {};
+  const seen = new Set;
+  const containers = new Set;
+  const readRef = (value) => {
+    if (!value || typeof value !== "object")
+      return null;
+    const r = value;
+    const ref = typeof r.key === "string" && /^(builtin:|ext:)/.test(r.key) ? { key: r.key } : typeof r.tabId === "string" && r.tabId ? { tabId: r.tabId } : null;
+    if (!ref || seen.has(referenceId(ref)))
+      return null;
+    seen.add(referenceId(ref));
+    return ref;
+  };
+  const read = (value) => {
+    if (!Array.isArray(value))
+      return [];
+    const out = [];
+    for (const entry of value) {
+      if (!entry || typeof entry !== "object")
+        continue;
+      const r = entry;
+      if (r.type === "tab") {
+        const ref = readRef(r);
+        if (ref)
+          out.push({ type: "tab", ...ref });
+        continue;
+      }
+      if (r.type !== "folder" && r.type !== "divider" || typeof r.id !== "string" || !r.id || containers.has(r.id))
+        continue;
+      containers.add(r.id);
+      if (r.type === "divider")
+        out.push({ type: "divider", id: r.id, ...typeof r.label === "string" ? { label: r.label } : {} });
+      else
+        out.push({
+          type: "folder",
+          id: r.id,
+          name: typeof r.name === "string" && r.name.trim() ? r.name.trim() : "Folder",
+          ...typeof r.icon === "string" ? { icon: r.icon } : {},
+          ...r.customIcon && typeof r.customIcon === "object" ? { customIcon: r.customIcon } : {},
+          view: r.view === "grid" ? "grid" : "list",
+          children: Array.isArray(r.children) ? r.children.map(readRef).filter((ref) => !!ref) : []
+        });
+    }
+    return out;
+  };
+  return { version: 1, primary: read(input.primary), secondary: read(input.secondary) };
+}
+function normalizeOrganization(model, org = organizationFor(model)) {
+  const clean = sanitizeOrganization(org);
+  const owner = new Map([...model.primary.map((key) => [key, "primary"]), ...model.secondary.map((key) => [key, "secondary"])]);
+  const normalize = (side) => {
+    const keep = (ref) => !ref.key || !owner.has(ref.key) || owner.get(ref.key) === side;
+    const items = clean[side].flatMap((item) => item.type === "tab" ? keep(item) ? [item] : [] : item.type === "folder" ? [{ ...item, children: item.children.filter(keep) }] : [item]);
+    const included = new Set(references(items).map((ref) => ref.key));
+    for (const key of model[side])
+      if (!included.has(key))
+        items.push({ type: "tab", key });
+    return items;
+  };
+  return { version: 1, primary: normalize("primary"), secondary: normalize("secondary") };
+}
+function removeOrganizationItem(org, side, id) {
+  return { ...org, [side]: org[side].flatMap((item) => itemId(item) !== id ? [item] : item.type === "folder" ? item.children.map((ref) => ({ type: "tab", ...ref })) : []) };
+}
+function relocateOrganizationItem(org, id, to, index = -1, folderId) {
+  let moved = null;
+  const strip = (items) => items.flatMap((item) => {
+    if (itemId(item) === id) {
+      moved = item;
+      return [];
+    }
+    if (item.type !== "folder")
+      return [item];
+    return [{ ...item, children: item.children.filter((ref) => {
+      if (referenceId(ref) !== id)
+        return true;
+      moved = { type: "tab", ...ref };
+      return false;
+    }) }];
+  });
+  const primary = strip(org.primary), secondary = strip(org.secondary);
+  const item = moved;
+  if (!item || folderId && item.type !== "tab")
+    return org;
+  const target = to === "primary" ? primary : secondary;
+  if (folderId) {
+    const folderIndex = target.findIndex((entry) => entry.type === "folder" && entry.id === folderId);
+    const folder = target[folderIndex];
+    if (!folder || folder.type !== "folder" || item.type !== "tab")
+      return org;
+    const children = [...folder.children];
+    children.splice(index < 0 ? children.length : Math.min(index, children.length), 0, item);
+    target[folderIndex] = { ...folder, children };
+  } else
+    target.splice(index < 0 ? target.length : Math.min(index, target.length), 0, item);
+  return { version: 1, primary, secondary };
+}
+function browserVisible(model, key) {
+  return !model.hidden.includes(key) || !!model.closeHidden?.includes(key);
+}
+function canonicalAddress(id) {
+  if (id === "ooc" || id === "feedback")
+    return "council";
+  return id.startsWith("spindle:") && id.includes(":tab:") ? id.replace(/:\d+$/, "") : id;
+}
+function importNativeOrganization(raw, model, findKey) {
+  const entries = Array.isArray(raw) ? raw : [];
+  const protectedContainers = new Set(organizationFor(model).secondary.filter((item) => item.type !== "tab").map((item) => item.id));
+  const ref = (id) => {
+    const key = findKey(id) ?? findKey(canonicalAddress(id));
+    return key ? { key } : { tabId: canonicalAddress(id) };
+  };
+  const primary = entries.flatMap((r) => {
+    if (!r || typeof r !== "object")
+      return [];
+    if (r.type === "tab" && typeof r.tabId === "string")
+      return [{ type: "tab", ...ref(r.tabId) }];
+    if (r.type === "divider")
+      return protectedContainers.has(r.id) ? [] : [r];
+    if (r.type === "folder" && Array.isArray(r.children)) {
+      const children = r.children.filter((id) => typeof id === "string").map(ref);
+      if (protectedContainers.has(r.id))
+        return children.filter((child) => !child.key || !model.secondary.includes(child.key)).map((child) => ({ type: "tab", ...child }));
+      return [{ ...r, children }];
+    }
+    return [];
+  });
+  return normalizeOrganization(model, sanitizeOrganization({ primary, secondary: organizationFor(model).secondary }));
+}
+function projectNativeOrganization(org, resolve) {
+  const address = (ref) => ref.key ? resolve(ref.key) : ref.tabId;
+  return [...org.primary, ...org.secondary].flatMap((item) => {
+    if (item.type === "tab") {
+      const id = address(item);
+      return id ? [{ type: "tab", tabId: canonicalAddress(id) }] : [];
+    }
+    if (item.type === "divider")
+      return [item];
+    return [{ ...item, children: item.children.map(address).filter((id) => !!id).map(canonicalAddress) }];
+  });
+}
+
 // src/core/select.ts
 function listForSide(model, side) {
   return side === "primary" ? model.primary : model.secondary;
@@ -832,6 +1006,9 @@ function sideOfKey(model, key) {
   if (model.secondary.includes(key))
     return "secondary";
   return null;
+}
+function visibleCount(model, side) {
+  return visibleKeys(model, side).length;
 }
 
 // src/core/reduce.ts
@@ -895,6 +1072,9 @@ function applyMove(model, key, to, index, activateDest) {
   }
   if (activateDest && !isHidden(next, key)) {
     next = { ...next, active: { ...next.active, [to]: key } };
+  }
+  if (from === "secondary" && from !== to && next.drawers.secondary.open && visibleCount(next, "secondary") === 0) {
+    next = { ...next, drawers: { ...next.drawers, secondary: { ...next.drawers.secondary, open: false } } };
   }
   return next;
 }
@@ -1106,7 +1286,7 @@ function sameKeys(a, b) {
   }
   return true;
 }
-function reduce(model, intent) {
+function reduceFlat(model, intent) {
   switch (intent.t) {
     case "move":
       return applyMove(model, intent.key, intent.to, intent.index, intent.activateDest);
@@ -1136,6 +1316,110 @@ function reduce(model, intent) {
     }
   }
 }
+function nearbyOrganizationLeaf(before, after, side, removedId) {
+  const roots = organizationFor(before)[side];
+  const position = roots.findIndex((item) => itemId(item) === removedId || item.type === "folder" && item.children.some((ref) => ref.key === removedId));
+  const selectable = (key) => !!key && after[side].includes(key) && !after.hidden.includes(key) && !after.closed.includes(key);
+  const candidates = roots.map((item, index) => ({ item, index })).filter(({ item }) => itemId(item) !== removedId).sort((a, b) => Math.abs(a.index - position) - Math.abs(b.index - position) || a.index - b.index);
+  for (const { item } of candidates) {
+    const key = (item.type === "tab" ? [item] : item.type === "folder" ? item.children : []).find((ref) => selectable(ref.key))?.key;
+    if (key)
+      return key;
+  }
+  return after[side].find((key) => selectable(key)) ?? null;
+}
+function closeEmptySecondary(next) {
+  if (!next.drawers.secondary.open || visibleCount(next, "secondary") > 0)
+    return next;
+  return { ...next, drawers: { ...next.drawers, secondary: { ...next.drawers.secondary, open: false } } };
+}
+function reduce(model, intent) {
+  if (intent.t === "browseFolder") {
+    if (intent.id && !folderFor(model, intent.side, intent.id))
+      return model;
+    const old = model.folderBrowser ?? { primary: null, secondary: null };
+    if (old[intent.side] === intent.id)
+      return model;
+    return {
+      ...model,
+      folderBrowser: { ...old, [intent.side]: intent.id },
+      rememberedLeaf: { ...model.rememberedLeaf ?? model.active, [intent.side]: model.active[intent.side] ?? model.rememberedLeaf?.[intent.side] ?? null },
+      ...intent.id ? { active: { ...model.active, [intent.side]: null } } : {}
+    };
+  }
+  if (intent.t === "setOrganization") {
+    const organization = sanitizeOrganization(intent.organization);
+    const keys = (side) => references(organization[side]).flatMap((ref) => ref.key ? [ref.key] : []);
+    const primary = keys("primary"), secondary = keys("secondary");
+    for (const side of ["primary", "secondary"])
+      for (const key of model[side]) {
+        if (!primary.includes(key) && !secondary.includes(key))
+          (side === "primary" ? primary : secondary).push(key);
+      }
+    let next = { ...model, primary, secondary, organization };
+    next = { ...next, organization: normalizeOrganization(next) };
+    if (model.folderBrowser) {
+      const selected = { ...model.folderBrowser };
+      for (const side of ["primary", "secondary"])
+        if (selected[side] && !folderFor(next, side, selected[side])) {
+          const deleted = folderFor(model, side, selected[side]);
+          const movedSide = side === "primary" ? "secondary" : "primary";
+          if (folderFor(next, movedSide, selected[side])) {
+            selected[movedSide] = selected[side];
+            next = { ...next, active: { ...next.active, [movedSide]: null }, rememberedLeaf: { ...next.rememberedLeaf ?? next.active, [movedSide]: next.active[movedSide] } };
+            next = { ...next, drawers: { ...next.drawers, [movedSide]: { ...next.drawers[movedSide], open: true } } };
+          }
+          selected[side] = null;
+          const leaf = deleted?.children.find((ref) => ref.key && next[side].includes(ref.key) && !next.hidden.includes(ref.key) && !next.closed.includes(ref.key))?.key ?? nearbyOrganizationLeaf(model, next, side, `folder:${model.folderBrowser[side]}`);
+          next = { ...next, active: { ...next.active, [side]: leaf } };
+        }
+      next = { ...next, folderBrowser: selected };
+    }
+    for (const side of ["primary", "secondary"])
+      if (next.active[side] && !next[side].includes(next.active[side])) {
+        const key = next.active[side], other = side === "primary" ? "secondary" : "primary";
+        if (next[other].includes(key) && next.folderBrowser)
+          next = { ...next, folderBrowser: { ...next.folderBrowser, [other]: null } };
+        next = { ...next, active: { ...next.active, [side]: nearbyOrganizationLeaf(model, next, side, key), ...next[other].includes(key) ? { [other]: key } : {} }, ...next[other].includes(key) ? { drawers: { ...next.drawers, [other]: { ...next.drawers[other], open: true } } } : {} };
+      }
+    for (const side of ["primary", "secondary"])
+      if (next.folderBrowser?.[side])
+        next = { ...next, active: { ...next.active, [side]: null } };
+    if (model.secondary.length > 0)
+      next = closeEmptySecondary(next);
+    return JSON.stringify(next) === JSON.stringify(model) ? model : next;
+  }
+  let next = reduceFlat(model, intent);
+  if (intent.t === "setHidden" && intent.hidden && next !== model)
+    next = closeEmptySecondary(next);
+  if (intent.t === "setHidden" && keyExists(model, intent.key)) {
+    const prior = model.closeHidden ?? [];
+    const closeHidden = intent.hidden && intent.origin === "close" ? [...new Set([...prior, intent.key])] : prior.filter((key) => key !== intent.key);
+    if (JSON.stringify(prior) !== JSON.stringify(closeHidden))
+      next = { ...next, closeHidden };
+  }
+  if (model.organization && (next.primary !== model.primary || next.secondary !== model.secondary)) {
+    let organization = organizationFor(model);
+    if (intent.t === "move" && sideOfKey(model, intent.key) !== intent.to)
+      organization = relocateOrganizationItem(organization, intent.key, intent.to);
+    next = { ...next, organization: normalizeOrganization(next, organization) };
+  }
+  if (model.folderBrowser) {
+    const browser = { ...model.folderBrowser };
+    if (intent.t === "activate" && next.active[intent.side] === intent.key)
+      browser[intent.side] = null;
+    if (intent.t === "deactivate")
+      browser[intent.side] = null;
+    if (intent.t === "move" && intent.activateDest)
+      browser[intent.to] = null;
+    if (JSON.stringify(browser) !== JSON.stringify(model.folderBrowser))
+      next = { ...next, folderBrowser: browser };
+    for (const side of ["primary", "secondary"])
+      if (browser[side] && next.active[side] !== null)
+        next = { ...next, active: { ...next.active, [side]: null } };
+  }
+  return JSON.stringify(next) === JSON.stringify(model) ? model : next;
+}
 function foldIntents(model, intents) {
   let next = model;
   for (const intent of intents) {
@@ -1144,6 +1428,27 @@ function foldIntents(model, intents) {
   return next;
 }
 var init_reduce = () => {};
+
+// src/layout/desktop-widths.ts
+function noteModelDrawerWidths(primary, secondary) {
+  if (Number.isFinite(primary) && primary > 0)
+    _primary = primary;
+  if (Number.isFinite(secondary) && secondary > 0)
+    _secondary = secondary;
+}
+function getModelDrawerWidth(side) {
+  return side === "primary" ? _primary : _secondary;
+}
+function setPhoneWidthActive(side, active) {
+  _phoneWidthActive[side] = active;
+}
+function isPhoneWidthActive(side) {
+  return _phoneWidthActive[side];
+}
+var _primary = null, _secondary = null, _phoneWidthActive;
+var init_desktop_widths = __esm(() => {
+  _phoneWidthActive = { primary: false, secondary: false };
+});
 
 // src/dom/motion-prefs.ts
 function prefersReducedMotion() {
@@ -1560,6 +1865,19 @@ var init_panel_motion = __esm(() => {
   ensureAnchorTracking();
 });
 
+// src/dom/safe-area.ts
+function safeTopPx() {
+  if (typeof document === "undefined" || !document.body)
+    return 0;
+  const probe = document.createElement("div");
+  probe.style.cssText = `position:fixed;top:0;left:0;width:0;height:${SAFE_TOP};visibility:hidden;pointer-events:none`;
+  document.body.appendChild(probe);
+  const h = probe.getBoundingClientRect().height;
+  probe.remove();
+  return Number.isFinite(h) && h > 0 ? h : 0;
+}
+var SAFE_TOP = "var(--app-interactive-safe-top, env(safe-area-inset-top, 0px))";
+
 // src/sidebar/styles.ts
 function injectHorizontalStripStyles() {
   injectStyles("sidebar-ux-location-horizontal", HORIZONTAL_STRIP_CSS);
@@ -1881,12 +2199,14 @@ var SECONDARY_WIDTH_VAR = "--sidebar-ux-secondary-w", MAIN_MIRROR_WIDTH_VAR = "-
   }
   /* Tab buttons: uniform width on mobile horizontal layout.
      Matches main sidebar's mobile tabBtnLabeled size (52×48). */
+  .sidebar-ux-tab-list button.canvas-folder-button,
   .sidebar-ux-tab-list button[data-tab-id] {
     width: 52px !important;
     min-width: 0;
     flex-shrink: 0;
     padding: 6px 4px !important;
   }
+  .sidebar-ux-tab-list button.canvas-folder-button.sidebar-ux-tab-labeled,
   .sidebar-ux-tab-list button[data-tab-id].sidebar-ux-tab-labeled {
     width: 52px !important;
     height: 48px !important;
@@ -1921,8 +2241,11 @@ var SECONDARY_WIDTH_VAR = "--sidebar-ux-secondary-w", MAIN_MIRROR_WIDTH_VAR = "-
      .sidebar-ux-side-left specificity and use !important —
      desktop rules set inset 3px/–3px with !important and
      would otherwise win. */
+  .sidebar-ux-secondary-wrapper .sidebar-ux-tab-list button.canvas-folder-button.sidebar-ux-tab-active,
   .sidebar-ux-secondary-wrapper .sidebar-ux-tab-list button[data-tab-id].sidebar-ux-tab-active,
+  .sidebar-ux-secondary-wrapper.sidebar-ux-side-left .sidebar-ux-tab-list button.canvas-folder-button.sidebar-ux-tab-active,
   .sidebar-ux-secondary-wrapper.sidebar-ux-side-left .sidebar-ux-tab-list button[data-tab-id].sidebar-ux-tab-active,
+  .sidebar-ux-secondary-wrapper.sidebar-ux-side-right .sidebar-ux-tab-list button.canvas-folder-button.sidebar-ux-tab-active,
   .sidebar-ux-secondary-wrapper.sidebar-ux-side-right .sidebar-ux-tab-list button[data-tab-id].sidebar-ux-tab-active {
     box-shadow: inset 0 -3px 0 var(--lumiverse-primary) !important;
     border-radius: 8px 8px 0 0 !important;
@@ -2080,8 +2403,11 @@ var SECONDARY_WIDTH_VAR = "--sidebar-ux-secondary-w", MAIN_MIRROR_WIDTH_VAR = "-
   /* Active tab: bottom underline on mobile. Must beat the desktop
      .sidebar-ux-side-left/right inset rules → same shape as the
      secondary block (wrapper-scoped + !important). */
+  .sidebar-ux-main-mirror-wrapper .sidebar-ux-tab-list button.canvas-folder-button.sidebar-ux-tab-active,
   .sidebar-ux-main-mirror-wrapper .sidebar-ux-tab-list button[data-tab-id].sidebar-ux-tab-active,
+  .sidebar-ux-main-mirror-wrapper.sidebar-ux-side-left .sidebar-ux-tab-list button.canvas-folder-button.sidebar-ux-tab-active,
   .sidebar-ux-main-mirror-wrapper.sidebar-ux-side-left .sidebar-ux-tab-list button[data-tab-id].sidebar-ux-tab-active,
+  .sidebar-ux-main-mirror-wrapper.sidebar-ux-side-right .sidebar-ux-tab-list button.canvas-folder-button.sidebar-ux-tab-active,
   .sidebar-ux-main-mirror-wrapper.sidebar-ux-side-right .sidebar-ux-tab-list button[data-tab-id].sidebar-ux-tab-active {
     box-shadow: inset 0 -3px 0 var(--lumiverse-primary) !important;
     border-radius: 8px 8px 0 0 !important;
@@ -2307,7 +2633,9 @@ html.${LOCATION_CLASS_BOTTOM} [data-strip-axis="horizontal"][data-pin-owner="sec
    must never stretch it. */
 html.${LOCATION_CLASS_TOP} [data-strip-axis="horizontal"] .sidebar-ux-tab-list button[data-tab-id],
 html.${LOCATION_CLASS_BOTTOM} [data-strip-axis="horizontal"] .sidebar-ux-tab-list button[data-tab-id],
+html.${LOCATION_CLASS_TOP} [data-strip-axis="horizontal"] .sidebar-ux-tab-list button.canvas-folder-button,
 html.${LOCATION_CLASS_TOP} [data-strip-axis="horizontal"] .sidebar-ux-tab-list button.sidebar-ux-main-tab-mirror-btn,
+html.${LOCATION_CLASS_BOTTOM} [data-strip-axis="horizontal"] .sidebar-ux-tab-list button.canvas-folder-button,
 html.${LOCATION_CLASS_BOTTOM} [data-strip-axis="horizontal"] .sidebar-ux-tab-list button.sidebar-ux-main-tab-mirror-btn,
 html.${LOCATION_CLASS_TOP} [data-strip-axis="horizontal"] .sidebar-ux-tab-list button[data-canvas-os-start],
 html.${LOCATION_CLASS_BOTTOM} [data-strip-axis="horizontal"] .sidebar-ux-tab-list button[data-canvas-os-start] {
@@ -2517,11 +2845,13 @@ html.sidebar-ux-start-edge-inner.${LOCATION_CLASS_BOTTOM} [data-strip-axis="hori
 /* Active indicator on the panel-facing side: top-edge strip -> bottom inset,
    bottom-edge strip -> top inset. */
 html.${LOCATION_CLASS_TOP} [data-strip-axis="horizontal"] .sidebar-ux-tab-list button[data-tab-id].sidebar-ux-tab-active,
+html.${LOCATION_CLASS_TOP} [data-strip-axis="horizontal"] .sidebar-ux-tab-list button.canvas-folder-button.sidebar-ux-tab-active,
 html.${LOCATION_CLASS_TOP} [data-strip-axis="horizontal"] .sidebar-ux-tab-list button.sidebar-ux-main-tab-mirror-btn.sidebar-ux-tab-active {
   box-shadow: inset 0 -3px 0 var(--lumiverse-primary) !important;
   border-radius: 8px 8px 0 0 !important;
 }
 html.${LOCATION_CLASS_BOTTOM} [data-strip-axis="horizontal"] .sidebar-ux-tab-list button[data-tab-id].sidebar-ux-tab-active,
+html.${LOCATION_CLASS_BOTTOM} [data-strip-axis="horizontal"] .sidebar-ux-tab-list button.canvas-folder-button.sidebar-ux-tab-active,
 html.${LOCATION_CLASS_BOTTOM} [data-strip-axis="horizontal"] .sidebar-ux-tab-list button.sidebar-ux-main-tab-mirror-btn.sidebar-ux-tab-active {
   box-shadow: inset 0 3px 0 var(--lumiverse-primary) !important;
   border-radius: 0 0 8px 8px !important;
@@ -2583,7 +2913,7 @@ function closedTransformPx(side, widthPx) {
 function applyWrapperStripEdge(wrapper, edge) {
   if (!wrapper)
     return;
-  const safeTop = "env(safe-area-inset-top, 0px)";
+  const safeTop = SAFE_TOP;
   const safeBottom = "env(safe-area-inset-bottom, 0px)";
   const strip = "var(--sidebar-ux-strip-h, 56px)";
   const top = edge === "top" ? `calc(${safeTop} + ${strip})` : safeTop;
@@ -2593,10 +2923,10 @@ function applyWrapperStripEdge(wrapper, edge) {
   if (wrapper.style.bottom !== bottom)
     wrapper.style.bottom = bottom;
 }
-function syncSpacerForLocation(spacer, location) {
+function syncSpacerForLocation(spacer, location2) {
   if (!spacer)
     return;
-  if (location === "sides") {
+  if (location2 === "sides") {
     if (spacer.style.width !== "56px")
       spacer.style.width = "56px";
     if (spacer.style.height !== "auto")
@@ -2653,7 +2983,7 @@ function createDrawerShell(options) {
   const initWrapperTransform = initialOpen ? "translateX(0)" : `translateX(${closedTransformPx(side, initWidth)}px)`;
   wrapper.style.cssText = `
     position: fixed;
-    top: env(safe-area-inset-top, 0px); bottom: env(safe-area-inset-bottom, 0px);
+    top: ${SAFE_TOP}; bottom: env(safe-area-inset-bottom, 0px);
     z-index: 9990;
     display: flex;
     align-items: stretch;
@@ -3844,7 +4174,7 @@ function destroyPinChrome() {
   clearSplitVar();
   sweepStrayPinHosts();
 }
-var TAB_LIST_PINNED_CLASS = "sidebar-ux-tab-list--pinned", TAB_LIST_PIN_HOST_CLASS = "sidebar-ux-tab-list-pin-host", PIN_OWNER_SECONDARY2 = "secondary", PIN_OWNER_MAIN2 = "main", TAB_LIST_SPACER_CLASS = "sidebar-ux-tab-list-spacer", STRIP_AXIS_ATTR = "data-strip-axis", STRIP_EDGE_ATTR = "data-strip-edge", STRIP_AXIS_HORIZONTAL = "horizontal", STRIP_AXIS_VERTICAL = "vertical", PIN_Z_INDEX = "10000", PIN_Z_INDEX_SECONDARY = "10001", SAFE_TOP = "env(safe-area-inset-top, 0px)", SAFE_BOTTOM = "env(safe-area-inset-bottom, 0px)", SAFE_LEFT = "env(safe-area-inset-left, 0px)", SAFE_RIGHT = "env(safe-area-inset-right, 0px)", INNER_BORDER = "1px solid var(--lumiverse-primary-020)", CHAT_FACING_BORDER = "1px solid var(--lumiverse-primary-020)", SPLIT_VAR = "--sidebar-ux-hsplit", SPLIT_HANDLE_CLASS = "sidebar-ux-hsplit-handle", SPLIT_HANDLE_NEAR_CLASS = "sidebar-ux-hsplit-handle--near", SPLIT_REVEAL_RADIUS_PX = 100, SPLIT_MIN_SIDE_PX = 64, _pinHost = null, _pinSpacer = null, _restoreParent = null, _restoreNext = null, _splitHandle = null, _splitDragging = false, _splitDragCancel = null, _splitDragFinish = null, _splitProximityCleanup = null, _mainPinHost = null;
+var TAB_LIST_PINNED_CLASS = "sidebar-ux-tab-list--pinned", TAB_LIST_PIN_HOST_CLASS = "sidebar-ux-tab-list-pin-host", PIN_OWNER_SECONDARY2 = "secondary", PIN_OWNER_MAIN2 = "main", TAB_LIST_SPACER_CLASS = "sidebar-ux-tab-list-spacer", STRIP_AXIS_ATTR = "data-strip-axis", STRIP_EDGE_ATTR = "data-strip-edge", STRIP_AXIS_HORIZONTAL = "horizontal", STRIP_AXIS_VERTICAL = "vertical", PIN_Z_INDEX = "10000", PIN_Z_INDEX_SECONDARY = "10001", SAFE_BOTTOM = "env(safe-area-inset-bottom, 0px)", SAFE_LEFT = "env(safe-area-inset-left, 0px)", SAFE_RIGHT = "env(safe-area-inset-right, 0px)", INNER_BORDER = "1px solid var(--lumiverse-primary-020)", CHAT_FACING_BORDER = "1px solid var(--lumiverse-primary-020)", SPLIT_VAR = "--sidebar-ux-hsplit", SPLIT_HANDLE_CLASS = "sidebar-ux-hsplit-handle", SPLIT_HANDLE_NEAR_CLASS = "sidebar-ux-hsplit-handle--near", SPLIT_REVEAL_RADIUS_PX = 100, SPLIT_MIN_SIDE_PX = 64, _pinHost = null, _pinSpacer = null, _restoreParent = null, _restoreNext = null, _splitHandle = null, _splitDragging = false, _splitDragCancel = null, _splitDragFinish = null, _splitProximityCleanup = null, _mainPinHost = null;
 var init_tab_position = __esm(() => {
   init_store();
   init_state();
@@ -3871,6 +4201,7 @@ function scanForHostSettings(fiber, depth, maxDepth, visited) {
       const hasSetSetting = keys.includes("setSetting") && typeof state.setSetting === "function";
       if (hasDrawerSettings) {
         _cachedDrawerSettings = state.drawerSettings;
+        _drawerSettingsFromFiber = true;
       }
       if (hasSetSetting) {
         _cachedSetSetting = state.setSetting;
@@ -4023,6 +4354,10 @@ async function writeHostDrawerSettingsViaApi(patch, signal) {
       body: JSON.stringify({ value: merged })
     });
     if (res.ok) {
+      if (!_drawerSettingsFromFiber) {
+        _cachedDrawerSettings = merged;
+        _cacheTimestamp = Date.now();
+      }
       dlog("writeHostDrawerSettingsViaApi: ok", { patch });
       return true;
     }
@@ -4036,16 +4371,185 @@ async function writeHostDrawerSettingsViaApi(patch, signal) {
     signal?.removeEventListener("abort", abortFromCaller);
   }
 }
+function liveStoreState() {
+  try {
+    const findApi = findHostStoreApi;
+    const state = typeof findApi === "function" ? findApi()?.getState?.() : null;
+    return state && typeof state === "object" ? state : null;
+  } catch {
+    return null;
+  }
+}
+function readLiveHostHiddenTabIds() {
+  const live = liveStoreState()?.drawerSettings;
+  if (!live || typeof live !== "object")
+    return null;
+  return Array.isArray(live.hiddenTabIds) ? live.hiddenTabIds.slice() : [];
+}
+async function readHostReturnedHiddenTabIds(signal) {
+  const live = liveStoreState()?.drawerSettings;
+  const source = live && typeof live === "object" ? live : await readHostDrawerSettingsViaApi(signal);
+  const marker = source?.[RETURNED_HIDDEN_MARKER_KEY];
+  return Array.isArray(marker) ? marker.filter((id) => typeof id === "string") : null;
+}
+function writeLiveHostHiddenTabIds(ids, marker) {
+  const state = liveStoreState();
+  if (!state?.drawerSettings || typeof state.setSetting !== "function")
+    return false;
+  try {
+    const next = { ...state.drawerSettings, hiddenTabIds: ids };
+    if (marker === null)
+      delete next[RETURNED_HIDDEN_MARKER_KEY];
+    else if (marker !== undefined)
+      next[RETURNED_HIDDEN_MARKER_KEY] = marker;
+    state.setSetting("drawerSettings", next);
+  } catch (err) {
+    dlog("writeLiveHostHiddenTabIds: store write failed", String(err));
+    return false;
+  }
+  if (!_drawerSettingsFromFiber) {
+    _cachedDrawerSettings = { ..._cachedDrawerSettings ?? state.drawerSettings, hiddenTabIds: ids };
+    _cacheTimestamp = Date.now();
+  }
+  return true;
+}
+async function readHostHiddenTabIds(signal) {
+  const live = readLiveHostHiddenTabIds();
+  if (live)
+    return live;
+  const cached = getHostDrawerSettings();
+  if (cached && Array.isArray(cached.hiddenTabIds) && cached.hiddenTabIds.length > 0) {
+    return cached.hiddenTabIds.slice();
+  }
+  const viaApi = await readHostDrawerSettingsViaApi(signal);
+  return viaApi ? Array.isArray(viaApi.hiddenTabIds) ? viaApi.hiddenTabIds.slice() : [] : null;
+}
+async function writeHostHiddenTabIds(ids, signal, marker) {
+  if (writeLiveHostHiddenTabIds(ids, marker))
+    return true;
+  return writeHostDrawerSettingsViaApi({
+    hiddenTabIds: ids,
+    ...marker !== undefined ? { [RETURNED_HIDDEN_MARKER_KEY]: marker } : {}
+  }, signal);
+}
+async function readHostDrawerSettingsViaApi(signal) {
+  const controller = new AbortController;
+  const abortFromCaller = () => controller.abort();
+  if (signal?.aborted)
+    controller.abort();
+  else
+    signal?.addEventListener("abort", abortFromCaller, { once: true });
+  const timeout = setTimeout(() => controller.abort(), 3000);
+  try {
+    const doFetch = _settingsApiFetch ?? ((url, init) => fetch(url, init));
+    const res = await doFetch("/api/v1/settings/drawerSettings", {
+      signal: controller.signal,
+      method: "GET",
+      credentials: "include",
+      headers: { Accept: "application/json" }
+    });
+    let value;
+    if (res.status === 404) {
+      value = {};
+    } else {
+      if (!res.ok)
+        return null;
+      const row = await res.json();
+      if (!row || typeof row.value !== "object" || row.value === null)
+        return null;
+      value = row.value;
+    }
+    findHostSettings();
+    if (!_drawerSettingsFromFiber) {
+      _cachedDrawerSettings = value;
+      _cacheTimestamp = Date.now();
+    }
+    return value;
+  } catch (err) {
+    dlog("readHostDrawerSettingsViaApi: failed", String(err));
+    return null;
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener("abort", abortFromCaller);
+  }
+}
 function isHostDrawerSettingsWritable() {
   if (_testSetSetting)
     return true;
   findHostSettings();
   return _cachedSetSetting !== null;
 }
-var _cachedDrawerSettings = null, _cachedSetSetting = null, _cacheTimestamp = 0, CACHE_TTL_MS = 3000, _testSetSetting = null, _settingsApiFetch = null;
+function readHostCenterChatWithSidebar() {
+  const state = findHostStoreApi()?.getState?.();
+  if (state?.fullSettingsLoaded === false)
+    return null;
+  const v = state?.[CENTER_CHAT_KEY];
+  return typeof v === "boolean" ? v : null;
+}
+function whenHostCenterChatReady(onReady) {
+  let cancelled = false;
+  const started = Date.now();
+  const tick = () => {
+    if (cancelled)
+      return;
+    const v = readHostCenterChatWithSidebar();
+    if (v !== null) {
+      onReady(v);
+      return;
+    }
+    if (Date.now() - started < 15000)
+      timer = setTimeout(tick, 250);
+  };
+  let timer = setTimeout(tick, 250);
+  return () => {
+    cancelled = true;
+    if (timer)
+      clearTimeout(timer);
+  };
+}
+async function writeHostCenterChatWithSidebar(value) {
+  if (callHostStoreAction("setSetting", CENTER_CHAT_KEY, value))
+    return true;
+  try {
+    const doFetch = _settingsApiFetch ?? ((url, init) => fetch(url, init));
+    const res = await doFetch(`/api/v1/settings/${CENTER_CHAT_KEY}`, {
+      method: "PUT",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ value })
+    });
+    return res.ok;
+  } catch (err) {
+    dlog("writeHostCenterChatWithSidebar: failed", String(err));
+    return false;
+  }
+}
+function subscribeHostCenterChatWithSidebar(onChange) {
+  const api = findHostStoreApi();
+  if (!api?.subscribe)
+    return () => {};
+  let last = readHostCenterChatWithSidebar();
+  return api.subscribe((state) => {
+    if (state?.fullSettingsLoaded === false)
+      return;
+    const v = state?.[CENTER_CHAT_KEY];
+    if (typeof v !== "boolean")
+      return;
+    if (last === null) {
+      last = v;
+      return;
+    }
+    if (v === last)
+      return;
+    last = v;
+    onChange(v);
+  });
+}
+var _cachedDrawerSettings = null, _cachedSetSetting = null, _cacheTimestamp = 0, CACHE_TTL_MS = 3000, _drawerSettingsFromFiber = false, _testSetSetting = null, _settingsApiFetch = null, RETURNED_HIDDEN_MARKER_KEY = "canvasReturnedHiddenTabIds", CENTER_CHAT_KEY = "centerChatWithSidebar";
 var init_host_settings = __esm(() => {
   init_fiber();
   init_log();
+  init_store();
   init_store();
 });
 
@@ -4500,6 +5004,661 @@ var init_hooks_module = __esm(() => {
   k2 = typeof requestAnimationFrame == "function";
 });
 
+// src/tabs/folder-icons.ts
+function attributes(attrs) {
+  if (!attrs || typeof attrs !== "object")
+    return "";
+  return Object.entries(attrs).flatMap(([name, raw]) => {
+    name = attrNames[name] ?? name;
+    if (!allowedAttrs.has(name) || typeof raw !== "string" || raw.length > 12000)
+      return [];
+    const value = raw.trim();
+    if ((name === "fill" || name === "stroke") && value !== "none" && value !== "currentColor")
+      return [];
+    if (/url|[<>&"']/i.test(value))
+      return [];
+    return [` ${name}="${escape(value)}"`];
+  }).join("");
+}
+function sanitizeCustomIcon(raw) {
+  if (!raw || typeof raw !== "object")
+    return;
+  const icon = raw;
+  const box = typeof icon.viewBox === "string" ? icon.viewBox.trim().split(/[ ,]+/).map(Number) : [];
+  if (box.length !== 4 || box.some((n) => !Number.isFinite(n) || Math.abs(n) > 1e5) || box[2] <= 0 || box[3] <= 0 || !Array.isArray(icon.elements) || icon.elements.length > 64)
+    return;
+  const safeAttrs = (attrs) => {
+    const out = {};
+    for (const [name, value] of Object.entries(attrs ?? {}))
+      if (attributes({ [name]: value }))
+        out[name] = value;
+    return out;
+  };
+  return { viewBox: box.join(" "), attrs: safeAttrs(icon.attrs), elements: icon.elements.filter((el) => tags.has(el?.tag)).map((el) => ({ tag: el.tag, attrs: safeAttrs(el.attrs) })) };
+}
+function parseCustomSvg(text) {
+  if (new TextEncoder().encode(text).length > 32768)
+    throw new Error("SVG must be smaller than 32 KB.");
+  const doc = new DOMParser().parseFromString(text, "image/svg+xml");
+  const svg = doc.documentElement;
+  if (svg.localName !== "svg" || doc.querySelector("parsererror"))
+    throw new Error("Choose a valid SVG icon.");
+  const read = (el) => Object.fromEntries(Array.from(el.attributes).map((a) => [a.name, a.value]));
+  const icon = sanitizeCustomIcon({ viewBox: svg.getAttribute("viewBox") ?? "0 0 24 24", attrs: read(svg), elements: Array.from(svg.querySelectorAll("*")).filter((el) => tags.has(el.localName)).map((el) => ({ tag: el.localName, attrs: read(el) })) });
+  if (!icon || !icon.elements.length)
+    throw new Error("The SVG has no supported shapes.");
+  return icon;
+}
+function folderIconSvg(folder) {
+  const custom = sanitizeCustomIcon(folder.customIcon);
+  if (custom)
+    return `<svg width="20" height="20" viewBox="${escape(custom.viewBox)}"${attributes({ fill: "none", stroke: "currentColor", "stroke-width": "1.5", ...custom.attrs })}>${custom.elements.map((el) => `<${el.tag}${attributes(el.attrs)}/>`).join("")}</svg>`;
+  return `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${FOLDER_ICONS[folder.icon ?? "folder"] ?? FOLDER_ICONS.folder}</svg>`;
+}
+var FOLDER_ICONS, tags, attrNames, allowedAttrs, escape = (s) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+var init_folder_icons = __esm(() => {
+  FOLDER_ICONS = {
+    folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+    brain: '<path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/><path d="M17.599 6.5a3 3 0 0 0 .399-1.375"/><path d="M6.003 5.125A3 3 0 0 0 6.401 6.5"/><path d="M3.477 10.896a4 4 0 0 1 .585-.396"/><path d="M19.938 10.5a4 4 0 0 1 .585.396"/><path d="M6 18a4 4 0 0 1-1.967-.516"/><path d="M19.967 17.484A4 4 0 0 1 18 18"/>',
+    book: '<path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/>',
+    message: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+    database: '<ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/>',
+    palette: '<circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/>',
+    image: '<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>',
+    code: '<path d="m18 16 4-4-4-4"/><path d="m6 8-4 4 4 4"/><path d="m14.5 4-5 16"/>',
+    tools: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
+    game: '<line x1="6" x2="10" y1="11" y2="11"/><line x1="8" x2="8" y1="9" y2="13"/><line x1="15" x2="15.01" y1="12" y2="12"/><line x1="18" x2="18.01" y1="10" y2="10"/><path d="M17.32 5H6.68a4 4 0 0 0-3.978 3.59c-.006.052-.01.101-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258-.007-.05-.011-.1-.017-.151A4 4 0 0 0 17.32 5z"/>',
+    boxes: '<path d="M2.97 12.92A2 2 0 0 0 2 14.63v3.24a2 2 0 0 0 .97 1.71l3 1.8a2 2 0 0 0 2.06 0L12 19v-5.5l-5-3-4.03 2.42Z"/><path d="m7 16.5-4.74-2.85"/><path d="m7 16.5 5-3"/><path d="M7 16.5v5.17"/><path d="M12 13.5V19l3.97 2.38a2 2 0 0 0 2.06 0l3-1.8a2 2 0 0 0 .97-1.71v-3.24a2 2 0 0 0-.97-1.71L17 10.5l-5 3Z"/><path d="m17 16.5-5-3"/><path d="m17 16.5 4.74-2.85"/><path d="M17 16.5v5.17"/><path d="M7.97 4.42A2 2 0 0 0 7 6.13v4.37l5 3 5-3V6.13a2 2 0 0 0-.97-1.71l-3-1.8a2 2 0 0 0-2.06 0l-3 1.8Z"/><path d="M12 8 7.26 5.15"/><path d="m12 8 4.74-2.85"/><path d="M12 13.5V8"/>',
+    sparkles: '<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/><path d="M4 17v2"/><path d="M5 18H3"/>',
+    zap: '<path d="M4 14a1 1 0 0 1-.78-1.63l9.9-10.2a.5.5 0 0 1 .86.46l-1.92 6.02A1 1 0 0 0 13 10h7a1 1 0 0 1 .78 1.63l-9.9 10.2a.5.5 0 0 1-.86-.46l1.92-6.02A1 1 0 0 0 11 14z"/>'
+  };
+  tags = new Set(["path", "circle", "rect", "line", "polyline", "polygon", "ellipse"]);
+  attrNames = { strokeWidth: "stroke-width", strokeLinecap: "stroke-linecap", strokeLinejoin: "stroke-linejoin", fillRule: "fill-rule", clipRule: "clip-rule", fillOpacity: "fill-opacity", strokeOpacity: "stroke-opacity" };
+  allowedAttrs = new Set(["d", "points", "cx", "cy", "r", "x", "y", "x1", "y1", "x2", "y2", "width", "height", "rx", "ry", "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "fill-rule", "clip-rule", "opacity", "fill-opacity", "stroke-opacity"]);
+});
+
+// src/dom/new-id.ts
+function newOrganizationId() {
+  const ctx = getHostBridgeContext();
+  try {
+    const id = ctx?.uuid?.v4?.();
+    if (typeof id === "string" && id)
+      return id;
+  } catch {}
+  return uuidV4FromRandomValues();
+}
+function uuidV4FromRandomValues() {
+  const bytes = new Uint8Array(16);
+  const c = globalThis.crypto;
+  if (c?.getRandomValues)
+    c.getRandomValues(bytes);
+  else
+    for (let i = 0;i < 16; i++)
+      bytes[i] = Math.floor(Math.random() * 256);
+  bytes[6] = bytes[6] & 15 | 64;
+  bytes[8] = bytes[8] & 63 | 128;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+var init_new_id = () => {};
+
+// node_modules/preact/jsx-runtime/dist/jsxRuntime.module.js
+function u3(e, t, n, o, i, u) {
+  t || (t = {});
+  var a, c, p = t;
+  if ("ref" in p)
+    for (c in p = {}, t)
+      c == "ref" ? a = t[c] : p[c] = t[c];
+  var l2 = { type: e, props: p, key: n, ref: a, __k: null, __: null, __b: 0, __e: null, __c: null, constructor: undefined, __v: --f3, __i: -1, __u: 0, __source: i, __self: u };
+  if (typeof e == "function" && (a = e.defaultProps))
+    for (c in a)
+      p[c] === undefined && (p[c] = a[c]);
+  return l.vnode && l.vnode(l2), l2;
+}
+var f3 = 0;
+var init_jsxRuntime_module = __esm(() => {
+  init_preact_module();
+  init_preact_module();
+});
+
+// src/tabs/configure-organization.tsx
+function Icon(props) {
+  const paths = { plus: "M12 5v14M5 12h14", more: "M5 12h.01M12 12h.01M19 12h.01", right: "m9 6 6 6-6 6", down: "m6 9 6 6 6-6", up: "m6 15 6-6 6 6", swap: "M3 7h18l-4-4M21 17H3l4 4", trash: "M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7", grip: "" };
+  return /* @__PURE__ */ u3("svg", {
+    viewBox: "0 0 24 24",
+    fill: "none",
+    stroke: "currentColor",
+    "stroke-width": "1.5",
+    "stroke-linecap": "round",
+    "stroke-linejoin": "round",
+    "aria-hidden": "true",
+    children: props.name === "grip" ? [9, 15].flatMap((x) => [5, 12, 19].map((y) => /* @__PURE__ */ u3("circle", {
+      cx: x,
+      cy: y,
+      r: "1.5"
+    }))) : /* @__PURE__ */ u3("path", {
+      d: paths[props.name]
+    })
+  });
+}
+function OrganizationName(props) {
+  const [text, setText] = d2(props.value);
+  y2(() => setText(props.value), [props.value]);
+  return /* @__PURE__ */ u3("input", {
+    "data-organization-name": props.id,
+    class: "canvas-organization-name",
+    "aria-label": props.kind === "folder" ? "Folder name" : "Divider label",
+    placeholder: props.kind === "divider" ? "Divider label (optional)" : undefined,
+    value: text,
+    onInput: (e) => setText(e.currentTarget.value),
+    onBlur: () => {
+      const value = text.trim() || (props.kind === "folder" ? "Folder" : "");
+      setText(value);
+      if (value !== props.value)
+        props.onSave(value);
+    },
+    onKeyDown: (e) => {
+      if (e.key === "Enter")
+        e.currentTarget.blur();
+    }
+  });
+}
+function ConfigureOrganization(props) {
+  const { organization, side, tabs, onChange, onConfigureDragStart, renderTab } = props;
+  const latestOrganization = A2(organization);
+  latestOrganization.current = organization;
+  const [expanded, setExpanded] = d2(new Set);
+  const [iconEditor, setIconEditor] = d2(null);
+  const [actionEditor, setActionEditor] = d2(null);
+  const [error, setError] = d2(null);
+  y2(() => {
+    const focus = (event) => {
+      const id = event.detail;
+      if (!organization[side].some((item) => item.type !== "tab" && item.id === id))
+        return;
+      setExpanded((current) => new Set([...current, id]));
+      requestAnimationFrame(() => document.querySelector(`[data-organization-id="${CSS.escape(id)}"]`)?.scrollIntoView({ block: "nearest" }));
+    };
+    document.addEventListener("canvas:configure-organization-focus", focus);
+    return () => {
+      document.removeEventListener("canvas:configure-organization-focus", focus);
+    };
+  }, [organization, side]);
+  const update = (id, patch) => onChange({ ...organization, [side]: organization[side].map((item) => itemId(item) === id ? { ...item, ...patch } : item) });
+  const move = (id, to, index = -1, folder) => {
+    const label = document.activeElement?.getAttribute("aria-label");
+    if (folder && to === side)
+      setExpanded((current) => new Set([...current, folder]));
+    onChange(relocateOrganizationItem(organization, id, to, index, folder));
+    requestAnimationFrame(() => {
+      const column = document.querySelector(`[data-side="${to}"]`);
+      const row = column?.querySelector(`[data-organization-ref="${CSS.escape(id)}"]`);
+      const control = label ? row?.querySelector(`button[aria-label="${CSS.escape(label)}"]:not(:disabled)`) : null;
+      const fallback = row?.querySelector(".canvas-organization-more") ?? column?.querySelector(".canvas-organization-disclosure");
+      const focus = control ?? fallback;
+      focus?.focus();
+    });
+  };
+  const remove = (id) => {
+    const roots = organization[side], index = roots.findIndex((item) => itemId(item) === id);
+    const neighbor = roots[index + 1] ?? roots[index - 1];
+    onChange(removeOrganizationItem(organization, side, id));
+    requestAnimationFrame(() => {
+      const column = document.querySelector(`[data-side="${side}"]`);
+      const row = neighbor ? column?.querySelector(`[data-organization-ref="${CSS.escape(itemId(neighbor))}"]`) : null;
+      const focus = row?.querySelector("input,button") ?? column?.closest(".canvas-configure-tabs-column")?.querySelector(".canvas-organization-create button");
+      focus?.focus();
+    });
+  };
+  const create = (type) => {
+    const id = newOrganizationId();
+    const item = type === "folder" ? { type, id, name: "Folder", icon: "folder", view: "list", children: [] } : { type, id };
+    if (type === "folder")
+      setExpanded(new Set([...expanded, id]));
+    onChange({ ...organization, [side]: [...organization[side], item] });
+    requestAnimationFrame(() => {
+      const input = document.querySelector(`[data-organization-name="${id}"]`);
+      input?.focus();
+      input?.select();
+    });
+  };
+  const dragHandle = (id) => /* @__PURE__ */ u3("span", {
+    class: "canvas-configure-tabs-drag-handle",
+    onPointerDown: (event) => onConfigureDragStart(event, id, side),
+    title: "Drag to reorder",
+    children: /* @__PURE__ */ u3(Icon, {
+      name: "grip"
+    })
+  });
+  const more = (id, title) => /* @__PURE__ */ u3("button", {
+    type: "button",
+    class: "canvas-organization-more",
+    title: "More actions",
+    "aria-label": `Actions for ${title}`,
+    "aria-expanded": actionEditor === id,
+    "aria-controls": `canvas-organization-actions-${id}`,
+    onClick: () => setActionEditor(actionEditor === id ? null : id),
+    children: /* @__PURE__ */ u3(Icon, {
+      name: "more"
+    })
+  });
+  const actions = (id, index, parent, item) => {
+    if (actionEditor !== id)
+      return null;
+    const siblings = parent ? organization[side].find((item) => item.type === "folder" && item.id === parent) : null;
+    const length = siblings?.type === "folder" ? siblings.children.length : organization[side].length;
+    return /* @__PURE__ */ u3("div", {
+      id: `canvas-organization-actions-${id}`,
+      class: "canvas-organization-action-panel",
+      children: [
+        /* @__PURE__ */ u3("div", {
+          class: "canvas-organization-row-actions",
+          role: "group",
+          "aria-label": "Reorder",
+          children: [
+            /* @__PURE__ */ u3("button", {
+              type: "button",
+              title: "Move up",
+              "aria-label": "Move up",
+              disabled: index === 0,
+              onClick: () => move(id, side, index - 1, parent),
+              children: /* @__PURE__ */ u3(Icon, {
+                name: "up"
+              })
+            }),
+            /* @__PURE__ */ u3("button", {
+              type: "button",
+              title: "Move down",
+              "aria-label": "Move down",
+              disabled: index === length - 1,
+              onClick: () => move(id, side, index + 1, parent),
+              children: /* @__PURE__ */ u3(Icon, {
+                name: "down"
+              })
+            })
+          ]
+        }),
+        (!item || item.type === "tab") && /* @__PURE__ */ u3("label", {
+          class: "canvas-organization-destination",
+          children: [
+            "Move to",
+            /* @__PURE__ */ u3("select", {
+              "aria-label": "Move tab to",
+              value: parent ?? "root",
+              onChange: (e) => {
+                const value = e.currentTarget.value;
+                setActionEditor(null);
+                move(id, side, -1, value === "root" ? undefined : value);
+              },
+              children: [
+                /* @__PURE__ */ u3("option", {
+                  value: "root",
+                  children: "Drawer root"
+                }),
+                organization[side].filter((item) => item.type === "folder").map((folder) => /* @__PURE__ */ u3("option", {
+                  value: folder.id,
+                  children: folder.name
+                }, folder.id))
+              ]
+            })
+          ]
+        }),
+        getSettings().secondSidebarEnabled && /* @__PURE__ */ u3("button", {
+          type: "button",
+          title: "Move to other drawer",
+          "aria-label": "Move to other drawer",
+          onClick: () => {
+            setActionEditor(null);
+            move(id, side === "primary" ? "secondary" : "primary");
+          },
+          children: [
+            /* @__PURE__ */ u3(Icon, {
+              name: "swap"
+            }),
+            /* @__PURE__ */ u3("span", {
+              children: "Other drawer"
+            })
+          ]
+        }),
+        item && item.type !== "tab" && /* @__PURE__ */ u3("button", {
+          type: "button",
+          class: "canvas-organization-delete",
+          title: item.type === "folder" ? "Delete folder; keep its tabs" : "Delete divider",
+          "aria-label": item.type === "folder" ? "Delete folder; keep its tabs" : "Delete divider",
+          onClick: () => {
+            setActionEditor(null);
+            remove(id);
+          },
+          children: [
+            /* @__PURE__ */ u3(Icon, {
+              name: "trash"
+            }),
+            /* @__PURE__ */ u3("span", {
+              children: [
+                "Delete ",
+                item.type
+              ]
+            })
+          ]
+        })
+      ]
+    });
+  };
+  const leaf = (ref, index, parent) => {
+    const id = referenceId(ref), liveId = ref.key ? getHost()?.resolve(ref.key) : ref.tabId;
+    const tab = tabs.find((tab) => tab.id === liveId);
+    return /* @__PURE__ */ u3("div", {
+      class: `canvas-organization-leaf${parent ? " canvas-organization-child" : ""}`,
+      "data-organization-ref": id,
+      "data-organization-drag-id": id,
+      "data-organization-drag-kind": "tab",
+      "data-organization-parent": parent,
+      "data-organization-index": index,
+      children: [
+        dragHandle(id),
+        /* @__PURE__ */ u3("div", {
+          class: "canvas-organization-existing-row",
+          children: tab ? renderTab(tab, index, side) : /* @__PURE__ */ u3("div", {
+            class: "canvas-configure-tabs-row row-hidden",
+            children: /* @__PURE__ */ u3("div", {
+              class: "canvas-configure-tabs-row-info",
+              children: /* @__PURE__ */ u3("div", {
+                class: "canvas-configure-tabs-copy",
+                children: [
+                  /* @__PURE__ */ u3("span", {
+                    class: "canvas-configure-tabs-row-title",
+                    children: ref.key?.split("/").pop() ?? ref.tabId
+                  }),
+                  /* @__PURE__ */ u3("p", {
+                    class: "canvas-configure-tabs-row-description",
+                    children: "Currently unavailable"
+                  })
+                ]
+              })
+            })
+          })
+        }),
+        more(id, tab?.title ?? "unavailable tab"),
+        actions(id, index, parent)
+      ]
+    }, id);
+  };
+  const creation = /* @__PURE__ */ u3("div", {
+    class: "canvas-organization-create",
+    role: "group",
+    "aria-label": `Add to ${side === "primary" ? "main" : "second"} drawer`,
+    children: [
+      /* @__PURE__ */ u3("button", {
+        type: "button",
+        onClick: () => create("folder"),
+        children: [
+          /* @__PURE__ */ u3(Icon, {
+            name: "plus"
+          }),
+          "Folder"
+        ]
+      }),
+      /* @__PURE__ */ u3("button", {
+        type: "button",
+        onClick: () => create("divider"),
+        children: [
+          /* @__PURE__ */ u3(Icon, {
+            name: "plus"
+          }),
+          "Divider"
+        ]
+      })
+    ]
+  });
+  return /* @__PURE__ */ u3(S, {
+    children: [
+      props.renderHeader(creation),
+      /* @__PURE__ */ u3("div", {
+        class: "canvas-configure-tabs-list",
+        "data-side": side,
+        children: /* @__PURE__ */ u3("div", {
+          class: "canvas-organization-editor",
+          onKeyDown: (e) => {
+            if (e.key === "Escape" && (actionEditor || iconEditor)) {
+              e.preventDefault();
+              e.stopPropagation();
+            }
+            if (e.key === "Escape" && actionEditor) {
+              document.querySelector(`[aria-controls="${CSS.escape(`canvas-organization-actions-${actionEditor}`)}"]`)?.focus();
+              setActionEditor(null);
+            }
+            if (e.key === "Escape" && iconEditor) {
+              document.querySelector(`[aria-controls="${CSS.escape(`canvas-organization-icons-${iconEditor}`)}"]`)?.focus();
+              setIconEditor(null);
+            }
+          },
+          children: [
+            !organization[side].length && /* @__PURE__ */ u3("div", {
+              class: "canvas-configure-tabs-empty",
+              children: "No tabs assigned"
+            }),
+            error && /* @__PURE__ */ u3("div", {
+              role: "alert",
+              class: "canvas-configure-tabs-error",
+              children: error
+            }),
+            organization[side].map((item, index) => {
+              if (item.type === "tab")
+                return leaf(item, index);
+              const id = itemId(item);
+              return item.type === "folder" ? /* @__PURE__ */ u3("div", {
+                class: "canvas-organization-container",
+                "data-organization-id": item.id,
+                "data-organization-drag-id": id,
+                "data-organization-drag-kind": "folder",
+                "data-organization-index": index,
+                children: [
+                  /* @__PURE__ */ u3("div", {
+                    class: "canvas-configure-tabs-row canvas-organization-row",
+                    "data-organization-ref": id,
+                    "data-organization-index": index,
+                    children: [
+                      dragHandle(id),
+                      /* @__PURE__ */ u3("button", {
+                        type: "button",
+                        class: "canvas-organization-disclosure",
+                        "aria-label": `${expanded.has(item.id) ? "Collapse" : "Expand"} ${item.name}`,
+                        "aria-expanded": expanded.has(item.id),
+                        onClick: () => {
+                          const next = new Set(expanded);
+                          if (next.has(item.id))
+                            next.delete(item.id);
+                          else
+                            next.add(item.id);
+                          setExpanded(next);
+                        },
+                        children: /* @__PURE__ */ u3(Icon, {
+                          name: expanded.has(item.id) ? "down" : "right"
+                        })
+                      }),
+                      /* @__PURE__ */ u3("button", {
+                        type: "button",
+                        class: "canvas-organization-icon",
+                        "aria-label": `Edit ${item.name} icon`,
+                        "aria-expanded": iconEditor === item.id,
+                        "aria-controls": `canvas-organization-icons-${item.id}`,
+                        onClick: () => setIconEditor(iconEditor === item.id ? null : item.id),
+                        dangerouslySetInnerHTML: { __html: folderIconSvg(item) }
+                      }),
+                      /* @__PURE__ */ u3(OrganizationName, {
+                        id: item.id,
+                        kind: "folder",
+                        value: item.name,
+                        onSave: (name) => update(id, { name })
+                      }),
+                      /* @__PURE__ */ u3("small", {
+                        class: "canvas-organization-count",
+                        "aria-label": `${item.children.length} tabs`,
+                        children: item.children.length
+                      }),
+                      more(id, item.name)
+                    ]
+                  }),
+                  actions(id, index, undefined, item),
+                  iconEditor === item.id && /* @__PURE__ */ u3("div", {
+                    id: `canvas-organization-icons-${item.id}`,
+                    class: "canvas-organization-icons",
+                    role: "group",
+                    "aria-label": "Folder icon",
+                    children: [
+                      Object.keys(FOLDER_ICONS).map((icon) => /* @__PURE__ */ u3("button", {
+                        type: "button",
+                        title: icon,
+                        "aria-label": `${icon} icon`,
+                        "aria-pressed": !item.customIcon && (item.icon ?? "folder") === icon,
+                        onClick: () => update(id, { icon, customIcon: undefined }),
+                        dangerouslySetInnerHTML: { __html: folderIconSvg({ icon }) }
+                      }, icon)),
+                      /* @__PURE__ */ u3("textarea", {
+                        rows: 2,
+                        class: "canvas-organization-svg-paste",
+                        "aria-label": "Paste SVG icon",
+                        placeholder: "Paste an SVG icon…",
+                        onPaste: (event) => {
+                          event.preventDefault();
+                          try {
+                            update(id, { customIcon: parseCustomSvg(event.clipboardData?.getData("text") ?? "") });
+                            setError(null);
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : String(err));
+                          }
+                        }
+                      }),
+                      /* @__PURE__ */ u3("label", {
+                        class: "canvas-organization-import",
+                        children: [
+                          "Import SVG",
+                          /* @__PURE__ */ u3("input", {
+                            type: "file",
+                            accept: "image/svg+xml,.svg",
+                            onChange: async (e) => {
+                              const file = e.currentTarget.files?.[0];
+                              if (!file)
+                                return;
+                              const generation = currentLifecycleGeneration();
+                              try {
+                                if (file.size > 32768)
+                                  throw new Error("SVG must be smaller than 32 KB.");
+                                const text = await file.text();
+                                if (!isLifecycleCurrent(generation) || latestOrganization.current !== organization)
+                                  return;
+                                update(id, { customIcon: parseCustomSvg(text) });
+                                setError(null);
+                              } catch (err) {
+                                if (isLifecycleCurrent(generation) && latestOrganization.current === organization)
+                                  setError(err instanceof Error ? err.message : String(err));
+                              }
+                            }
+                          })
+                        ]
+                      })
+                    ]
+                  }),
+                  expanded.has(item.id) && item.children.map((ref, childIndex) => leaf(ref, childIndex, item.id))
+                ]
+              }, id) : /* @__PURE__ */ u3("div", {
+                class: "canvas-organization-container canvas-organization-divider-container",
+                "data-organization-id": item.id,
+                "data-organization-drag-id": id,
+                "data-organization-drag-kind": "divider",
+                "data-organization-index": index,
+                children: [
+                  /* @__PURE__ */ u3("div", {
+                    class: "canvas-configure-tabs-row canvas-organization-row canvas-organization-divider-row",
+                    "data-organization-ref": id,
+                    "data-organization-index": index,
+                    children: [
+                      dragHandle(id),
+                      /* @__PURE__ */ u3("span", {
+                        class: "canvas-tab-divider",
+                        "aria-hidden": "true"
+                      }),
+                      /* @__PURE__ */ u3(OrganizationName, {
+                        id: item.id,
+                        kind: "divider",
+                        value: item.label ?? "",
+                        onSave: (label) => update(id, { label })
+                      }),
+                      more(id, item.label || "divider")
+                    ]
+                  }),
+                  actions(id, index, undefined, item)
+                ]
+              }, id);
+            }),
+            /* @__PURE__ */ u3("div", {
+              class: "canvas-organization-end",
+              "aria-label": "End of drawer"
+            })
+          ]
+        })
+      })
+    ]
+  });
+}
+var ORGANIZATION_EDITOR_CSS = `
+  .canvas-organization-create { display:flex;flex-shrink:0;gap:2px; }
+  .canvas-organization-create button { display:inline-flex;align-items:center;gap:3px;min-height:24px;padding:3px 5px;border:0;border-radius:5px;background:transparent;color:var(--lumiverse-text-muted);font:inherit;font-size:calc(11px * var(--lumiverse-font-scale,1));white-space:nowrap;cursor:pointer; }
+  .canvas-organization-create svg { width:12px;height:12px; }
+  .canvas-organization-create button:hover,.canvas-organization-row button:hover,.canvas-organization-more:hover,.canvas-organization-action-panel button:hover { background:var(--lumiverse-primary-010);color:var(--lumiverse-text); }
+  .canvas-organization-editor { display:flex;flex-direction:column;gap:8px; }
+  .canvas-organization-container { display:flex;flex-direction:column;gap:6px;min-width:0; }
+  .canvas-organization-dragging { opacity:0!important; }
+  .canvas-organization-leaf { display:flex;flex-wrap:wrap;align-items:center;gap:2px;min-width:0;border:1px solid var(--lumiverse-border,#333);border-radius:14px;background:var(--lumiverse-bg-hover,var(--lumiverse-bg));padding:0 8px; }
+  .canvas-configure-tabs-overlay-clone.canvas-organization-leaf { justify-content:flex-start;gap:2px;padding:0 8px; }
+  .canvas-organization-leaf:has(.row-hidden) { background:var(--lumiverse-bg,#1a1a2e); }
+  .canvas-organization-existing-row .canvas-configure-tabs-row { background:transparent;border:0;padding-left:4px;padding-right:4px; }
+  .canvas-organization-existing-row { flex:1;min-width:0; }
+  .canvas-organization-existing-row .canvas-configure-tabs-drag-handle { display:none; }
+  .canvas-organization-child { margin-left:24px;border-left:2px solid var(--lumiverse-primary-020);padding-left:6px; }
+  .canvas-organization-more,.canvas-organization-row button,.canvas-organization-action-panel button { display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;gap:5px;min-width:28px;min-height:28px;border:0;border-radius:6px;padding:5px;color:var(--lumiverse-text-muted);background:transparent;font:inherit;font-size:calc(11px * var(--lumiverse-font-scale,1));cursor:pointer; }
+  .canvas-organization-more svg,.canvas-organization-row button svg,.canvas-organization-action-panel button svg { display:block;width:16px;height:16px; }
+  .canvas-organization-more[aria-expanded=true] { background:var(--lumiverse-primary-010);color:var(--lumiverse-primary); }
+  .canvas-organization-action-panel { display:flex;align-items:center;flex-wrap:wrap;gap:6px;width:100%;padding:6px 8px;border:1px solid var(--lumiverse-border);border-radius:8px;background:var(--lumiverse-bg); }
+  .canvas-organization-leaf > .canvas-organization-action-panel { margin:0 0 8px; }
+  .canvas-organization-row-actions { display:flex;gap:2px; }
+  .canvas-organization-destination { display:flex;align-items:center;gap:6px;flex:1;min-width:0;font-size:calc(11px * var(--lumiverse-font-scale,1));color:var(--lumiverse-text-muted); }
+  .canvas-organization-destination select { flex:1;width:0;min-width:70px;max-width:200px;min-height:28px;font:inherit;background:var(--lumiverse-bg);color:var(--lumiverse-text);border:1px solid var(--lumiverse-border);border-radius:6px;padding:4px; }
+  .canvas-organization-action-panel button:disabled { opacity:.3;cursor:default; }
+  .canvas-organization-action-panel button:disabled:hover { background:transparent;color:var(--lumiverse-text-muted); }
+  .canvas-organization-action-panel .canvas-organization-delete:hover { color:var(--lumiverse-error,var(--lumiverse-text)); }
+  .canvas-organization-row { gap:4px;align-items:center;min-height:50px;padding:8px; }
+  .canvas-organization-name { flex:1;width:0;min-width:48px;background:transparent;border:1px solid transparent;border-radius:4px;color:var(--lumiverse-text);font:inherit;font-size:calc(13px * var(--lumiverse-font-scale,1));padding:4px; }
+  .canvas-organization-name:hover { border-color:var(--lumiverse-border); }
+  .canvas-organization-name:focus { border-color:var(--lumiverse-primary);outline:none; }
+  .canvas-organization-count { min-width:20px;padding:2px 5px;border-radius:5px;background:var(--lumiverse-primary-008);color:var(--lumiverse-text-muted);font-size:calc(11px * var(--lumiverse-font-scale,1));text-align:center; }
+  .canvas-organization-row .canvas-organization-icon { width:30px;height:30px;border-radius:8px;background:var(--lumiverse-primary-010);color:var(--lumiverse-primary); }
+  .canvas-organization-icon svg { display:block;width:18px;height:18px; }
+  .canvas-organization-divider-row { min-height:40px;padding-top:5px;padding-bottom:5px;background:var(--lumiverse-bg,#1a1a2e); }
+  .canvas-organization-editor .canvas-organization-divider-row .canvas-tab-divider,
+  .canvas-configure-tabs-overlay-clone.canvas-organization-divider-row .canvas-tab-divider { width:24px;height:1px;margin:0 6px; }
+  .canvas-organization-icons { display:flex;flex-wrap:wrap;gap:4px;padding:8px 12px 8px 30px; }
+  .canvas-organization-icons button { display:flex;align-items:center;justify-content:center;width:30px;height:30px;padding:5px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--lumiverse-text-muted);cursor:pointer; }
+  .canvas-organization-icons button:hover { background:var(--lumiverse-primary-010); }
+  .canvas-organization-icons button svg { display:block;width:18px;height:18px; }
+  .canvas-organization-icons button[aria-pressed=true] { border-color:var(--lumiverse-primary);color:var(--lumiverse-primary); }
+  .canvas-organization-import { position:relative;font-size:calc(11px * var(--lumiverse-font-scale,1));padding:8px;border-radius:6px;color:var(--lumiverse-text-muted);cursor:pointer; }
+  .canvas-organization-import input { position:absolute;width:1px;height:1px;opacity:0;overflow:hidden; }
+  .canvas-organization-svg-paste { width:100%;font:inherit;font-size:calc(11px * var(--lumiverse-font-scale,1));color:var(--lumiverse-text);background:var(--lumiverse-bg);border:1px solid var(--lumiverse-border);border-radius:6px;padding:6px;resize:vertical; }
+  .canvas-organization-create button:focus-visible,.canvas-organization-more:focus-visible,.canvas-organization-row button:focus-visible,.canvas-organization-action-panel button:focus-visible,.canvas-organization-icons button:focus-visible,.canvas-organization-import:focus-within { outline:2px solid var(--lumiverse-primary);outline-offset:1px; }
+  .canvas-organization-end { min-height:16px; }
+  @media(max-width:500px) { .canvas-organization-child { margin-left:12px; } }
+  @media(pointer:coarse) { .canvas-organization-create button { min-height:32px; } .canvas-organization-more,.canvas-organization-row button,.canvas-organization-action-panel button { min-width:32px;min-height:32px; } }
+`;
+var init_configure_organization = __esm(() => {
+  init_hooks_module();
+  init_state();
+  init_dispatch();
+  init_folder_icons();
+  init_new_id();
+  init_jsxRuntime_module();
+});
+
 // src/tabs/core-tabs.ts
 function isCoreTabId(id) {
   return CORE_HIDE_LOCKED.has(id);
@@ -4590,11 +5749,9 @@ var init_configure_catalog = __esm(() => {
     "cortex",
     "databank",
     "create",
-    "ooc",
     "prompt",
     "council",
     "summary",
-    "feedback",
     "worldinfo",
     "imagegen",
     "wallpaper",
@@ -4606,7 +5763,7 @@ var init_configure_catalog = __esm(() => {
   BUILTIN_TAB_TITLES = {
     profile: "Profile",
     presets: "Reasoning",
-    loom: "Loom",
+    loom: "Presets",
     weaver: "Weaver",
     connections: "Connections",
     browser: "Pack Browser",
@@ -4675,6 +5832,11 @@ function liveIdForKey(key, tabs) {
     });
     if (idMatch)
       return idMatch.id;
+    if (builtinId === "ooc" || builtinId === "feedback") {
+      const council = tabs.find((t) => t.id === "council");
+      if (council)
+        return council.id;
+    }
     const titleMatch = builtinId ? tabs.find((t) => t.title === builtinId) : undefined;
     if (titleMatch)
       return titleMatch.id;
@@ -4693,6 +5855,11 @@ function keyForLiveId(id, tabs) {
   let match = tabs.find((t) => t.id === id);
   if (match)
     return match.key ?? null;
+  if (id === "ooc" || id === "feedback") {
+    const council = tabs.find((t) => t.id === "council");
+    if (council)
+      return council.key ?? null;
+  }
   const idBase = id.includes(":") ? id.slice(0, id.lastIndexOf(":")) : id;
   match = tabs.find((t) => {
     const tBase = t.id.includes(":") ? t.id.slice(0, t.id.lastIndexOf(":")) : t.id;
@@ -4818,6 +5985,7 @@ function baseSnapshotFromDraft(draft) {
     assignments.set(id, "secondary");
   }
   return {
+    ...draft.organization ? { organizationFingerprint: JSON.stringify(draft.organization) } : {},
     tabOrder: encodeHostTabOrder(draft),
     hiddenTabIds: [...draft.hiddenIds],
     drawerSide: draft.drawerSide,
@@ -4830,6 +5998,8 @@ function rebaseBaseIfEpochUnchanged(draftToCommit, epochAtStart, currentEpoch) {
   return baseSnapshotFromDraft(draftToCommit);
 }
 function isDraftDirty(draft, base) {
+  if (JSON.stringify(draft.organization) !== base.organizationFingerprint)
+    return true;
   const order = encodeHostTabOrder(draft);
   if (order.length !== base.tabOrder.length)
     return true;
@@ -5007,6 +6177,15 @@ var init_configure_model = __esm(() => {
   init_drawer_observer();
 });
 
+// src/tabs/configure-drop-target.ts
+function insertionIndexFromMidpoints(rows, y) {
+  for (let index = 0;index < rows.length; index++) {
+    if (y < rows[index].top + rows[index].height / 2)
+      return index;
+  }
+  return rows.length;
+}
+
 // src/tabs/builtin-icons.ts
 var BUILTIN_ICON_SVGS;
 var init_builtin_icons = __esm(() => {
@@ -5024,11 +6203,9 @@ var init_builtin_icons = __esm(() => {
     cortex: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 1 0-5.997.125 4 4 0 0 0-2.526 5.77 4 4 0 0 0 .556 6.588A4 4 0 1 0 12 18Z"/><path d="M12 5a3 3 0 1 1 5.997.125 4 4 0 0 1 2.526 5.77 4 4 0 0 1-.556 6.588A4 4 0 1 1 12 18Z"/><path d="M15 13a4.5 4.5 0 0 1-3-4 4.5 4.5 0 0 1-3 4"/><path d="M17.599 6.5a3 3 0 0 0 .399-1.375"/><path d="M6.003 5.125A3 3 0 0 0 6.401 6.5"/><path d="M3.477 10.896a4 4 0 0 1 .585-.396"/><path d="M19.938 10.5a4 4 0 0 1 .585.396"/><path d="M6 18a4 4 0 0 1-1.967-.516"/><path d="M19.967 17.484A4 4 0 0 1 18 18"/></svg>`,
     databank: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/></svg>`,
     create: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M15.707 21.293a1 1 0 0 1-1.414 0l-1.586-1.586a1 1 0 0 1 0-1.414l5.586-5.586a1 1 0 0 1 1.414 0l1.586 1.586a1 1 0 0 1 0 1.414z"/><path d="m18 13-1.375-6.874a1 1 0 0 0-.746-.776L3.235 2.028a1 1 0 0 0-1.207 1.207L5.35 15.879a1 1 0 0 0 .776.746L13 18"/><path d="m2.3 2.3 7.286 7.286"/><circle cx="11" cy="11" r="2"/></svg>`,
-    ooc: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></svg>`,
     prompt: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>`,
     council: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a2 2 0 1 0 4 0a2 2 0 0 0 -4 0"/><path d="M8 21v-1a2 2 0 0 1 2 -2h4a2 2 0 0 1 2 2v1"/><path d="M15 5a2 2 0 1 0 4 0a2 2 0 0 0 -4 0"/><path d="M17 10h2a2 2 0 0 1 2 2v1"/><path d="M5 5a2 2 0 1 0 4 0a2 2 0 0 0 -4 0"/><path d="M3 13v-1a2 2 0 0 1 2 -2h2"/></svg>`,
     summary: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M15 12h-5"/><path d="M15 8h-5"/><path d="M19 17V5a2 2 0 0 0-2-2H4"/><path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"/></svg>`,
-    feedback: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="m10 7-3 3 3 3"/><path d="M17 13v-1a2 2 0 0 0-2-2H7"/></svg>`,
     worldinfo: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></svg>`,
     imagegen: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></svg>`,
     wallpaper: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="9" r="2"/><path d="m9 17 6.1-6.1a2 2 0 0 1 2.81.01L22 15V5a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2"/><path d="M8 21h8"/><path d="M12 17v4"/></svg>`,
@@ -5313,6 +6490,219 @@ var init_mode_transition = __esm(() => {
   _drawerChain = Promise.resolve();
 });
 
+// src/tabs/host-preload.ts
+function cssEscape(value) {
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function")
+    return CSS.escape(value);
+  return value.replace(/(["\\])/g, "\\$1");
+}
+function propsOf(button) {
+  const fiber = getFiberFromElement(button);
+  if (!fiber)
+    return null;
+  const props = fiber.memoizedProps ?? fiber.pendingProps;
+  return props != null && typeof props === "object" ? props : null;
+}
+function relayHostDrawerTabIntent(button, intent) {
+  if (!button)
+    return false;
+  const handler = propsOf(button)?.[PROP[intent]];
+  if (typeof handler !== "function")
+    return false;
+  try {
+    handler({
+      pointerType: "mouse",
+      button: 0,
+      isPrimary: true,
+      target: button,
+      currentTarget: button
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+function idsToTry(tabId) {
+  const ids = tabId === "ooc" || tabId === "feedback" ? [tabId, "council"] : [tabId];
+  const stripped = tabId.replace(/:\d+$/, "");
+  if (stripped !== tabId)
+    ids.push(stripped);
+  return ids;
+}
+function hostButtonsForTab(tabId, preferred) {
+  const out = [];
+  const seen = new Set;
+  const add = (button) => {
+    if (!button || seen.has(button))
+      return;
+    seen.add(button);
+    out.push(button);
+  };
+  add(preferred ?? null);
+  try {
+    const sidebar = getMainSidebar();
+    if (!sidebar || typeof sidebar.querySelectorAll !== "function")
+      return out;
+    for (const id of idsToTry(tabId)) {
+      for (const button of Array.from(sidebar.querySelectorAll(`button[data-tab-id="${cssEscape(id)}"]`)))
+        add(button);
+    }
+  } catch {}
+  return out;
+}
+function warmFirst(tabId, intent, preferred) {
+  if (!tabId)
+    return;
+  try {
+    for (const button of hostButtonsForTab(tabId, preferred)) {
+      if (relayHostDrawerTabIntent(button, intent))
+        return;
+    }
+  } catch {}
+}
+function preloadHostDrawerTab(tabId, preferred) {
+  warmFirst(tabId, "down", preferred);
+}
+function warmHostDrawerTab(tabId, intent, preferred) {
+  warmFirst(tabId, intent, preferred);
+}
+function bindHostDrawerTabWarmup(button, tabIdFor) {
+  if (button.getAttribute(WARMUP_ATTR) === "1")
+    return;
+  button.setAttribute(WARMUP_ATTR, "1");
+  const id = () => tabIdFor?.() || button.getAttribute("data-tab-id") || "";
+  button.addEventListener("pointerenter", (event) => {
+    if (event.pointerType === "touch")
+      return;
+    warmHostDrawerTab(id(), "enter");
+  });
+  button.addEventListener("pointerleave", () => {
+    warmHostDrawerTab(id(), "leave");
+  });
+  button.addEventListener("pointerdown", (event) => {
+    const pe = event;
+    if (pe.pointerType === "touch" || pe.button !== 0 || pe.isPrimary === false)
+      return;
+    warmHostDrawerTab(id(), "down");
+  });
+  button.addEventListener("focus", () => {
+    warmHostDrawerTab(id(), "focus");
+  });
+  button.addEventListener("blur", () => {
+    warmHostDrawerTab(id(), "blur");
+  });
+}
+var PROP, WARMUP_ATTR = "data-canvas-host-warmup";
+var init_host_preload = __esm(() => {
+  init_fiber();
+  PROP = {
+    enter: "onPointerEnter",
+    leave: "onPointerLeave",
+    down: "onPointerDown",
+    focus: "onFocus",
+    blur: "onBlur"
+  };
+});
+
+// src/tabs/host-navigation.ts
+function leaveNativeFolderBrowser() {
+  const layout = getHostDrawerSettings()?.layout;
+  if (!Array.isArray(layout))
+    return;
+  const ids = new Set(layout.filter((item) => item?.type === "folder").map((item) => item.id));
+  const sidebar = getMainSidebar();
+  if (!sidebar)
+    return;
+  let fiber = getFiberFromElement(sidebar);
+  while (fiber) {
+    let hook = fiber.memoizedState;
+    for (let i = 0;hook && i < 60; i++, hook = hook.next) {
+      if (typeof hook.memoizedState === "string" && ids.has(hook.memoizedState) && typeof hook.queue?.dispatch === "function")
+        hook.queue.dispatch(null);
+    }
+    fiber = fiber.return;
+  }
+}
+function canonicalHostTabId(id) {
+  return id === "ooc" || id === "feedback" ? "council" : id;
+}
+function hostDrawerTab() {
+  const tab = findHostStoreApi()?.getState?.()?.drawerTab;
+  return typeof tab === "string" && tab ? tab : null;
+}
+function hostHasTab(id) {
+  const tab = hostDrawerTab();
+  return tab != null && canonicalHostTabId(tab) === canonicalHostTabId(id);
+}
+function navigateHostTab(id, suppliedButton) {
+  internalNavigation++;
+  try {
+    preloadHostDrawerTab(id, suppliedButton ?? null);
+    leaveNativeFolderBrowser();
+    const button = suppliedButton ?? findMainTabButton(id);
+    const visible = !!button && button.getAttribute("aria-hidden") !== "true";
+    if (visible)
+      button.click();
+    if (hostHasTab(id))
+      return true;
+    if (visible) {
+      dlog(`[tabmove] host click did not select ${id} (drawerTab=${hostDrawerTab() ?? "none"}); setDrawerTab`);
+      return callHostStoreAction("setDrawerTab", id);
+    }
+    return callHostStoreAction("openDrawer", id);
+  } finally {
+    internalNavigation--;
+  }
+}
+function observeExplicitHostNavigation() {
+  const api = findHostStoreApi(), original = api?.getState?.()?.openDrawer;
+  if (!api?.setState || typeof original !== "function")
+    return () => {};
+  const generation = currentLifecycleGeneration();
+  const wrapped = function(...args) {
+    const ev = typeof window !== "undefined" ? window.event : undefined;
+    const synthetic = !!ev && ev.isTrusted === false;
+    if (!internalNavigation && !synthetic && isLifecycleCurrent(generation) && typeof args[0] === "string") {
+      const key = getHost()?.findKey(args[0]), model = getModel();
+      if (key && model) {
+        const side = model.secondary.includes(key) ? "secondary" : "primary";
+        if (model.folderBrowser?.[side])
+          dispatch({ t: "activate", key, side });
+      }
+    }
+    return original.apply(this, args);
+  };
+  const originalModal = api.getState?.()?.openModal;
+  const wrappedModal = function(...args) {
+    if (args[0] === "configureTabs" && isLifecycleCurrent(generation)) {
+      Promise.resolve().then(() => (init_configure_modal(), {})).then((module) => {
+        if (isLifecycleCurrent(generation))
+          openConfigureTabsModal();
+      });
+      return;
+    }
+    if (typeof originalModal === "function")
+      return originalModal.apply(this, args);
+  };
+  api.setState({ openDrawer: wrapped, ...typeof originalModal === "function" ? { openModal: wrappedModal } : {} });
+  return () => {
+    if (api.getState?.()?.openDrawer === wrapped)
+      api.setState?.({ openDrawer: original });
+    if (api.getState?.()?.openModal === wrappedModal)
+      api.setState?.({ openModal: originalModal });
+  };
+}
+var internalNavigation = 0;
+var init_host_navigation = __esm(() => {
+  init_store();
+  init_log();
+  init_host_settings();
+  init_fiber();
+  init_dispatch();
+  init_buttons();
+  init_host_preload();
+});
+
 // src/os/start-strip-top-gate.ts
 function isStartAtStripTopGate() {
   try {
@@ -5377,7 +6767,7 @@ function closeWindowByLiveId(liveId) {
   if (!wasDisplayed) {
     return dispatchBatch([
       { t: "setClosed", key, closed: true },
-      ...hideOnClose ? [{ t: "setHidden", key, hidden: true }] : []
+      ...hideOnClose ? [{ t: "setHidden", key, hidden: true, origin: "close" }] : []
     ]);
   }
   if (model.drawers[side].open)
@@ -5385,7 +6775,7 @@ function closeWindowByLiveId(liveId) {
   const result = dispatchBatch([
     { t: "setClosed", key, closed: true },
     { t: "setDrawer", side, open: false },
-    ...hideOnClose ? [{ t: "setHidden", key, hidden: true }] : []
+    ...hideOnClose ? [{ t: "setHidden", key, hidden: true, origin: "close" }] : []
   ]);
   commandDrawerOpen(side, false);
   return result;
@@ -5417,7 +6807,7 @@ function launchEndVisibleIndex(side, mainDrawerSide, horizontal) {
   const physical = side === "primary" ? mainDrawerSide : mainDrawerSide === "left" ? "right" : "left";
   return physical === "right" ? 0 : -1;
 }
-function openWindowInDrawerByLiveId(liveId, side) {
+function openWindowInDrawerByLiveId(liveId, side, preservePosition = false) {
   if (!isOsModeEnabled())
     return Promise.resolve();
   const host = getHost();
@@ -5430,14 +6820,14 @@ function openWindowInDrawerByLiveId(liveId, side) {
   const isClosed = model.closed.includes(key);
   const isHidden = model.hidden.includes(key);
   const livesInTarget = side === "primary" ? model.primary.includes(key) : model.secondary.includes(key);
-  const placeAtEnd = !livesInTarget || isClosed || isHidden;
+  const placeAtEnd = !livesInTarget || !preservePosition && (isClosed || isHidden);
   const launchIndex = placeAtEnd ? launchEndVisibleIndex(side, model.side, isHorizontalStrip()) : -1;
   const movingOutOfSecondary = !livesInTarget && side === "primary";
   const secondaryCapture = movingOutOfSecondary ? Promise.resolve().then(() => (init_dispatch(), {})).then((m) => captureSecondaryNeighborForMove(liveId)) : Promise.resolve({ neighborBtn: null });
   const mainChrome = side === "secondary" ? captureMainMirrorMoveChrome(liveId, side) : Promise.resolve(null);
   const unhide = isHidden ? dispatchBatch([
     { t: "setHidden", key, hidden: false },
-    ...livesInTarget ? [{ t: "reorder", key, side, index: launchIndex }] : []
+    ...livesInTarget && !preservePosition ? [{ t: "reorder", key, side, index: launchIndex }] : []
   ]) : Promise.resolve();
   const drawerClosed = !model.drawers[side].open;
   const openDrawer = drawerClosed ? dispatch({ t: "setDrawer", side, open: true }) : Promise.resolve();
@@ -5459,7 +6849,7 @@ function openWindowInDrawerByLiveId(liveId, side) {
     }
   }).then(() => dispatchBatch([
     { t: "setClosed", key, closed: false },
-    ...isClosed && !isHidden && livesInTarget ? [{ t: "reorder", key, side, index: launchIndex }] : [],
+    ...isClosed && !isHidden && livesInTarget && !preservePosition ? [{ t: "reorder", key, side, index: launchIndex }] : [],
     { t: "activate", key, side }
   ])).then(() => {
     if (!movingOutOfSecondary)
@@ -5491,6 +6881,13 @@ function toggleWindowByLiveId(liveId, side) {
   }
   const displayed = model.drawers[side].open && model.active[side] === key;
   return displayed ? minimizeWindowByLiveId(liveId, side) : openWindowInDrawerByLiveId(liveId, side);
+}
+function openWindowInOwningDrawerByLiveId(liveId) {
+  const host = getHost(), model = getModel(), key = host?.findKey(liveId);
+  if (!model || !key)
+    return Promise.resolve();
+  const side = model.secondary.includes(key) ? "secondary" : "primary";
+  return openWindowInDrawerByLiveId(liveId, side, true);
 }
 var init_actions = __esm(() => {
   init_dispatch();
@@ -6243,6 +7640,7 @@ function resolveEntryIcon(tab, liveId) {
 }
 function deriveStartMenuEntries(model, resolve, tabs = getDrawerTabs(), opts = {}) {
   const manageMode = opts.manageMode ?? false;
+  const builtinTitles = new Map(getBuiltinCatalog().map((tab) => [tab.id, tab.title]));
   const tabsById = new Map(tabs.map((t) => [t.id, t]));
   const seen = new Set;
   const out = [];
@@ -6264,7 +7662,7 @@ function deriveStartMenuEntries(model, resolve, tabs = getDrawerTabs(), opts = {
       out.push({
         liveId,
         side,
-        title: tab?.title ?? key,
+        title: tab?.title ?? (coreId ? builtinTitles.get(coreId) : undefined) ?? key,
         iconSvg: icon.svg,
         iconUrl: icon.url,
         state,
@@ -6309,9 +7707,11 @@ function createMenuEntry(entry, targetSide) {
   verb.textContent = STATE_VERB[entry.state];
   status.appendChild(verb);
   item.append(rail, tile, label, status);
+  bindHostDrawerTabWarmup(item, () => entry.liveId);
   item.addEventListener("click", () => {
+    preloadHostDrawerTab(entry.liveId);
     hideStartMenu();
-    openWindowInDrawerByLiveId(entry.liveId, targetSide);
+    Promise.resolve().then(() => (init_actions(), {})).then((m) => openWindowInOwningDrawerByLiveId(entry.liveId));
   });
   return item;
 }
@@ -6448,9 +7848,78 @@ function buildMenu(targetSide) {
   const list = document.createElement("div");
   list.className = "canvas-os-start-menu__list";
   list.setAttribute("role", "presentation");
-  for (const entry of entries) {
-    list.appendChild(_manageMode ? createManageRow(entry, targetSide, refreshCount) : createMenuEntry(entry, targetSide));
-  }
+  const row = (entry) => _manageMode ? createManageRow(entry, targetSide, refreshCount) : createMenuEntry(entry, targetSide);
+  if (model.organization) {
+    const byKey = new Map(entries.map((entry) => [entry.key, entry]));
+    for (const side of ["primary", "secondary"]) {
+      const section = document.createElement("div");
+      section.className = "canvas-os-start-menu__organization";
+      if (model.secondary.length) {
+        const label = document.createElement("span");
+        label.className = "canvas-os-start-menu__drawer-label";
+        label.textContent = side === "primary" ? "Main drawer" : "Second drawer";
+        section.appendChild(label);
+      }
+      for (const item of organizationFor(model)[side]) {
+        if (item.type === "tab") {
+          const entry = item.key ? byKey.get(item.key) : null;
+          if (entry)
+            section.appendChild(row(entry));
+          continue;
+        }
+        if (item.type === "divider") {
+          const separator = document.createElement("div");
+          separator.className = "canvas-os-start-menu__divider";
+          separator.title = item.label ?? "";
+          separator.setAttribute("role", "separator");
+          section.appendChild(separator);
+          continue;
+        }
+        const children = item.children.flatMap((ref) => ref.key && byKey.has(ref.key) ? [byKey.get(ref.key)] : []);
+        if (!children.length)
+          continue;
+        const group = document.createElement("div");
+        group.className = "canvas-os-start-menu__folder-group";
+        const toggle = document.createElement("button");
+        toggle.type = "button";
+        toggle.className = "canvas-os-start-menu__folder";
+        toggle.setAttribute("role", "menuitem");
+        toggle.setAttribute("aria-expanded", "false");
+        const icon = document.createElement("span");
+        icon.innerHTML = folderIconSvg(item);
+        const name = document.createElement("span");
+        name.textContent = item.name;
+        const arrow = document.createElement("span");
+        arrow.textContent = "›";
+        arrow.setAttribute("aria-hidden", "true");
+        toggle.append(icon, name, arrow);
+        const content = document.createElement("div");
+        content.className = "canvas-os-start-menu__folder-children";
+        content.hidden = true;
+        content.setAttribute("role", "group");
+        content.setAttribute("aria-label", item.name);
+        for (const entry of children)
+          content.appendChild(row(entry));
+        toggle.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          content.hidden = !content.hidden;
+          toggle.setAttribute("aria-expanded", String(!content.hidden));
+          arrow.textContent = content.hidden ? "›" : "⌄";
+        });
+        toggle.addEventListener("keydown", (event) => {
+          if (event.key === "ArrowRight" && content.hidden || event.key === "ArrowLeft" && !content.hidden) {
+            event.preventDefault();
+            toggle.click();
+          }
+        });
+        group.append(toggle, content);
+        section.appendChild(group);
+      }
+      list.appendChild(section);
+    }
+  } else
+    for (const entry of entries)
+      list.appendChild(row(entry));
   menu.appendChild(list);
   return menu;
 }
@@ -6557,7 +8026,8 @@ function openStartMenu(side, button) {
     const inSides = isStartAtStripTop() || isVerticalSidesStrip(button);
     const preferredLeft = inSides ? screenSide === "right" ? rect.left - mRect.width - 8 : rect.right + 8 : rect.left;
     const renderedLeft = Math.max(8, Math.min(preferredLeft, window.innerWidth - mRect.width - 8));
-    const renderedTop = inSides ? isStartAtStripTop() ? 8 : Math.max(8, window.innerHeight - mRect.height - 8) : Math.max(8, Math.min(openUpward ? rect.top - mRect.height - 8 : rect.bottom + 8, window.innerHeight - mRect.height - 8));
+    const minTop = safeTopPx() + 8;
+    const renderedTop = inSides ? isStartAtStripTop() ? minTop : Math.max(minTop, window.innerHeight - mRect.height - 8) : Math.max(minTop, Math.min(openUpward ? rect.top - mRect.height - 8 : rect.bottom + 8, window.innerHeight - mRect.height - 8));
     menu.style.left = `${renderedLeft / uiScale}px`;
     menu.style.top = `${renderedTop / uiScale}px`;
     const placedRect = menu.getBoundingClientRect();
@@ -6641,7 +8111,7 @@ function attachMenuDismiss() {
       return;
     if (!_menu)
       return;
-    const items = Array.from(_menu.querySelectorAll('[role="menuitem"]'));
+    const items = Array.from(_menu.querySelectorAll('[role="menuitem"]')).filter((item) => !item.closest?.("[hidden]"));
     if (items.length === 0)
       return;
     const idx = items.indexOf(document.activeElement);
@@ -6822,16 +8292,18 @@ function teardownStartMenu() {
 }
 var START_ATTR2 = "data-canvas-os-start", START_SIDE_ATTR = "data-canvas-start-side", MENU_ID = "canvas-os-start-menu", TAB_LIST_BOTTOM_CLASS2 = "sidebar-ux-tab-list-bottom", _menu = null, _menuOpenFor = null, _menuButton = null, _menuRaf = 0, _menuAnim = null, _menuRevealed = false, _closing = null, _buttonRaf = 0, _unsubDocListeners = null, _manageMode = false, STATE_LABEL, STATE_VERB, STATE_MARK_SVG, MANAGE_EYE_SVG = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-6.5 10-6.5S22 12 22 12s-3.5 6.5-10 6.5S2 12 2 12Z"/><circle cx="12" cy="12" r="2.8"/></svg>', START_GLYPH_SVG = '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="5" r="1.8"/><circle cx="12" cy="5" r="1.8"/><circle cx="19" cy="5" r="1.8"/><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/><circle cx="5" cy="19" r="1.8"/><circle cx="12" cy="19" r="1.8"/><circle cx="19" cy="19" r="1.8"/></svg>', _onShellCreated = null;
 var init_start_menu = __esm(() => {
+  init_folder_icons();
   init_dispatch();
   init_store();
   init_state();
   init_start_strip_top_gate();
-  init_actions();
   init_secondary();
   init_drawer_shell();
   init_styles();
+  init_configure_catalog();
   init_builtin_icons();
   init_core_tabs();
+  init_host_preload();
   init_start_menu_styles();
   init_log();
   init_start_menu_motion();
@@ -6994,6 +8466,17 @@ var init_chrome_locations = __esm(() => {
 });
 
 // src/sidebar/main-renderer.ts
+function shouldSweepMainStripChild(el, startAtStripTop) {
+  if (el.classList.contains(MAIN_MIRROR_BTN_CLASS))
+    return false;
+  if (el.tagName === "BUTTON" && el.getAttribute("data-tab-id"))
+    return true;
+  if (el.getAttribute("data-canvas-organization") != null)
+    return false;
+  if (el.getAttribute("data-canvas-os-start") !== null && startAtStripTop)
+    return false;
+  return true;
+}
 function directChildByClass(parent, className) {
   for (const child of Array.from(parent.children)) {
     const el = child;
@@ -7199,6 +8682,7 @@ function ensureMirrorButton(container, listRoot, mirrorKey, insertBefore) {
     mirror.setAttribute("data-mirror-key", mirrorKey);
     mirror.addEventListener("click", onMirrorClick);
     mirror.addEventListener("contextmenu", onMirrorContextMenu);
+    bindHostDrawerTabWarmup(mirror);
     container.insertBefore(mirror, insertBefore);
   } else if (mirror.parentElement !== container || mirror !== insertBefore) {
     container.insertBefore(mirror, insertBefore);
@@ -7255,15 +8739,18 @@ function renderMainMirrorTabs() {
   const wantedKeys = new Set(regularKeys);
   for (const btn of Array.from(list.querySelectorAll(`button.${MAIN_MIRROR_BTN_CLASS}`))) {
     const key = btn.getAttribute("data-mirror-key") || "";
-    if (!wantedKeys.has(key) && key !== SETTINGS_MIRROR_KEY) {
+    if (!wantedKeys.has(key) && key !== SETTINGS_MIRROR_KEY && btn.getAttribute("data-canvas-organization") == null) {
       btn.remove();
     }
   }
   for (const child of Array.from(mainSection.children)) {
     const el = child;
-    if (!el.classList.contains(MAIN_MIRROR_BTN_CLASS) && !(el.getAttribute?.("data-canvas-os-start") !== null && isStartAtStripTopGate())) {
+    if (shouldSweepMainStripChild(el, isStartAtStripTopGate()))
       mainSection.removeChild(el);
-    }
+  }
+  for (const el of Array.from(mainSection.querySelectorAll("button[data-tab-id]"))) {
+    if (shouldSweepMainStripChild(el, isStartAtStripTopGate()) && el.parentElement)
+      el.remove();
   }
   const settingsTwin = findSettingsTwin();
   if (settingsTwin) {
@@ -7297,6 +8784,7 @@ function renderMainMirrorTabs() {
     if (title)
       setCanvasMainTitle(title);
   }
+  logTabButtonCensus("render");
   dlog("[main-renderer] render tabs", {
     order: Array.from(list.querySelectorAll(`button.${MAIN_MIRROR_BTN_CLASS}`)).map((b) => b.getAttribute("data-mirror-key") || "?"),
     activeKey,
@@ -7335,6 +8823,9 @@ function onMirrorClick(ev) {
     }
     return;
   }
+  const warmId = twin.liveId ?? mirror.getAttribute("data-tab-id") ?? "";
+  if (warmId)
+    preloadHostDrawerTab(warmId, twin.btn);
   if (isOsModeEnabled() && key && !key.startsWith("__")) {
     const osLiveId = twin.liveId ?? mirror.getAttribute("data-tab-id") ?? null;
     if (osLiveId) {
@@ -7352,7 +8843,7 @@ function onMirrorClick(ev) {
   }
   if (twin.btn && twin.btn.isConnected) {
     try {
-      twin.btn.click();
+      navigateHostTab(twin.liveId ?? mirror.getAttribute("data-tab-id") ?? "", twin.btn);
     } catch {}
   }
   const liveId = twin.liveId ?? mirror.getAttribute("data-tab-id") ?? null;
@@ -7443,6 +8934,8 @@ function teardownMainRenderer() {
 }
 var MAIN_MIRROR_LIST_CLASS = "sidebar-ux-main-tab-list-mirror", MAIN_MIRROR_BTN_CLASS = "sidebar-ux-main-tab-mirror-btn", MAIN_MIRROR_LIST_MAIN_CLASS = "sidebar-ux-tab-list-main", MAIN_MIRROR_LIST_BOTTOM_CLASS = "sidebar-ux-tab-list-bottom", SETTINGS_MIRROR_KEY = "__canvas-settings__", _unsubModelChanged2 = null, _unsubGhostPresentation = null, _renderRaf = null;
 var init_main_renderer = __esm(() => {
+  init_host_navigation();
+  init_host_preload();
   init_dispatch();
   init_state();
   init_start_strip_top_gate();
@@ -7614,7 +9107,10 @@ function activateMainMirrorFromRestore(hostBtn, title, opts) {
   const resolvedTitle = title || hostBtn?.getAttribute("title") || hostBtn?.getAttribute("aria-label") || undefined;
   if (hostBtn && hostBtn.isConnected) {
     try {
-      hostBtn.click();
+      if (hostBtn.getAttribute("aria-hidden") === "true")
+        navigateHostTab(hostBtn.getAttribute("data-tab-id") ?? "", hostBtn);
+      else
+        hostBtn.click();
     } catch {}
   }
   onMainMirrorTabActivated(resolvedTitle, opts);
@@ -7655,6 +9151,7 @@ function stopObservers() {
 }
 var initialState, _state;
 var init_main_tab_pin = __esm(() => {
+  init_host_navigation();
   init_store();
   init_state();
   init_mobile_exclusion();
@@ -7875,17 +9372,17 @@ function getHostMoveTabTo(force = false) {
   _moveTabToCacheTs = now;
   return null;
 }
-function requestHostTabLocation(tabId, location) {
+function requestHostTabLocation(tabId, location2) {
   const ui = getHostBridge()?.ui;
   if (ui?.requestTabLocation) {
     try {
-      ui.requestTabLocation(tabId, location);
+      ui.requestTabLocation(tabId, location2);
     } catch (err) {
       dwarn(`[tabmove] requestTabLocation threw for "${tabId}":`, err);
     }
     const after = readLocation(tabId);
-    if (locationMatches(after, location)) {
-      dlog(`[tabmove] requestHostTabLocation ok via=bridge tab=${tabId} loc=${JSON.stringify(location)}`);
+    if (locationMatches(after, location2)) {
+      dlog(`[tabmove] requestHostTabLocation ok via=bridge tab=${tabId} loc=${JSON.stringify(location2)}`);
       return { ok: true, via: "bridge" };
     }
     dlog(`[tabmove] requestTabLocation did not stick for "${tabId}" ` + `(got ${JSON.stringify(after)}; often non-CORE allowlist silent no-op). Trying store.moveTabTo.`);
@@ -7896,14 +9393,14 @@ function requestHostTabLocation(tabId, location) {
     return { ok: false, via: "none" };
   }
   try {
-    moveTabTo(tabId, location);
+    moveTabTo(tabId, location2);
   } catch (err) {
     dwarn(`[tabmove] store.moveTabTo threw for "${tabId}":`, err);
     return { ok: false, via: "none" };
   }
   const afterStore = readLocation(tabId);
-  if (locationMatches(afterStore, location)) {
-    dlog(`[tabmove] requestHostTabLocation ok via=store tab=${tabId} loc=${JSON.stringify(location)}`);
+  if (locationMatches(afterStore, location2)) {
+    dlog(`[tabmove] requestHostTabLocation ok via=store tab=${tabId} loc=${JSON.stringify(location2)}`);
     return { ok: true, via: "store" };
   }
   dwarn(`[tabmove] store.moveTabTo for "${tabId}" did not stick (loc=${JSON.stringify(afterStore)}).`);
@@ -8337,8 +9834,10 @@ async function mountExtensionRootFromMain(args) {
       const toggle = findMainDrawerToggle2();
       if (toggle)
         toggle.click();
-      else
-        targetButton.click();
+      else {
+        await Promise.resolve().then(() => init_host_navigation());
+        navigateHostTab(resolvedId, targetButton);
+      }
       await nextFrame();
     }
     const afterOpen = readHostMainDrawerState();
@@ -8352,7 +9851,8 @@ async function mountExtensionRootFromMain(args) {
           handoffId,
           wasTargetHidden
         }));
-        handoffButton.click();
+        await Promise.resolve().then(() => init_host_navigation());
+        navigateHostTab(handoffId, handoffButton);
         await nextFrame();
       } else {
         dwarn("[SecondaryDrawer] rootless selected extension has no main-tab handoff", {
@@ -8374,7 +9874,8 @@ async function mountExtensionRootFromMain(args) {
       if (liveTargetButton) {
         if (liveTargetButton.style.display === "none")
           liveTargetButton.style.display = "";
-        liveTargetButton.click();
+        await Promise.resolve().then(() => init_host_navigation());
+        navigateHostTab(resolvedId, liveTargetButton);
       }
     }
     dlog("[SecondaryDrawer] host state after selecting extension", JSON.stringify(readHostMainDrawerState()));
@@ -8779,6 +10280,7 @@ async function assignToSecondary(tabId, opts) {
   } else {
     await assignBuiltInTabToSecondary(ctx);
   }
+  scheduleTabCensus(`assign:${tab.tabId}`);
 }
 async function unassignFromSecondary(tabId) {
   dlog(`[SecondaryDrawer] unassigning ${tabId} from secondary`);
@@ -8920,6 +10422,13 @@ async function unassignFromSecondary(tabId) {
     closeSecondarySidebar();
     updateDrawerTabVisibility();
   }
+  scheduleTabCensus(`unassign:${tabId}`);
+}
+function scheduleTabCensus(tag) {
+  logTabButtonCensus(tag, { always: true });
+  if (!isDebug() || typeof window === "undefined")
+    return;
+  window.setTimeout(() => logTabButtonCensus(`${tag}:300ms`, { always: true }), 300);
 }
 function activateSecondaryTab(tabId) {
   _activeTabId = tabId;
@@ -8940,6 +10449,7 @@ function teardownSecondaryDrawer() {
 }
 var _state2 = "closed", _activeTabId = null, _restoringFromLayout = false, _suppressAutoActivation = false;
 var init_secondary_drawer = __esm(() => {
+  init_log();
   init_drawer_observer();
   init_buttons();
   init_assignment();
@@ -8977,6 +10487,7 @@ async function commitDraftToOwnedModel(draft, activeAtGestureStart, opts) {
   if (isModeSwitchBarrierActive()) {
     return { ok: false, error: "mode-switch-in-progress", superseded: true };
   }
+  const generation = currentLifecycleGeneration();
   const host = getHost();
   if (!host)
     return { ok: false, error: "Canvas tab model is not ready." };
@@ -9045,15 +10556,19 @@ async function commitDraftToOwnedModel(draft, activeAtGestureStart, opts) {
       }
     }
     for (const key of [...model.primary, ...model.secondary]) {
-      intents.push({ t: "setHidden", key, hidden: hidden.has(key) });
+      if (draft.organization && !host.findKey(host.resolve(key) ?? ""))
+        continue;
+      intents.push({ t: "setHidden", key, hidden: hidden.has(key), ...model.closeHidden?.includes(key) && model.hidden.includes(key) === hidden.has(key) ? { origin: "close" } : {} });
     }
     for (const key of model.closed) {
+      if (draft.organization && !host.findKey(host.resolve(key) ?? ""))
+        continue;
       if (model.hidden.includes(key) && !hidden.has(key)) {
         intents.push({ t: "setClosed", key, closed: false });
       }
     }
     if (commitBaseModel) {
-      const activeBeforeRebase = activeAtGestureStart ?? activeSelection(observedBeforeRebase);
+      const activeBeforeRebase = activeAtGestureStart ?? (draft.organization ? commitBaseModel.active : activeSelection(observedBeforeRebase));
       for (const source of ["primary", "secondary"]) {
         const active = activeBeforeRebase[source];
         if (!active || hidden.has(active))
@@ -9090,7 +10605,7 @@ async function commitDraftToOwnedModel(draft, activeAtGestureStart, opts) {
         await Promise.resolve().then(() => init_secondary());
         const missing = missingSecondaryButtonKeys(model, desiredSide, (key) => host.resolve(key), (liveId) => {
           const content = getSecondaryWrapper()?.querySelector(".sidebar-ux-panel-content");
-          return !!content?.querySelector(`[data-canvas-moved="${cssEscape2(liveId)}"]`);
+          return !!content?.querySelector(`[data-canvas-moved="${cssEscape3(liveId)}"]`);
         });
         if (missing.length > 0) {
           dlog("[owned-commit] placement pass: model-vs-DOM divergence healed", {
@@ -9104,7 +10619,7 @@ async function commitDraftToOwnedModel(draft, activeAtGestureStart, opts) {
     }
     const mirrorChrome = new Map;
     const secondaryChrome = new Map;
-    if (!opts?.skipChrome) {
+    if (!opts?.skipChrome || draft.organization) {
       for (const move of plannedMoves) {
         const liveId = host.resolve(move.key);
         if (!liveId)
@@ -9116,13 +10631,73 @@ async function commitDraftToOwnedModel(draft, activeAtGestureStart, opts) {
         }
       }
     }
+    if (draft.organization && plannedMoves.length && typeof document !== "undefined") {
+      const drawer = await Promise.resolve().then(() => (init_secondary_drawer(), {}));
+      await Promise.resolve().then(() => init_secondary());
+      await Promise.resolve().then(() => init_buttons());
+      const placed = [];
+      setSuppressAutoActivation(true);
+      try {
+        for (const move of plannedMoves) {
+          if (!isLifecycleCurrent(generation))
+            throw new Error("Canvas was disabled during placement.");
+          const id = host.resolve(move.key);
+          if (!id)
+            continue;
+          placed.push(move);
+          if (move.to === "secondary") {
+            await assignToSecondary(id, { facadeKey: move.key, openOnClosed: false, setActiveWhenReady: false });
+            if (!getSecondaryWrapper()?.querySelector(`[data-canvas-moved="${cssEscape3(id)}"]`))
+              throw new Error(`Could not place ${id} in the second drawer.`);
+          } else {
+            await unassignFromSecondary(id);
+            if (getSecondaryWrapper()?.querySelector(`[data-canvas-moved="${cssEscape3(id)}"]`))
+              throw new Error(`Could not return ${id} to the main drawer.`);
+          }
+        }
+      } catch (error) {
+        for (const move of placed.reverse()) {
+          if (!isLifecycleCurrent(generation))
+            break;
+          const id = host.resolve(move.key);
+          if (!id)
+            continue;
+          try {
+            if (move.to === "secondary")
+              await unassignFromSecondary(id);
+            else
+              await assignToSecondary(id, { facadeKey: move.key, openOnClosed: false, setActiveWhenReady: false });
+          } catch {}
+        }
+        if (isLifecycleCurrent(generation))
+          for (const side of ["primary", "secondary"]) {
+            const key = model.active[side], id = key ? host.resolve(key) : null;
+            if (id) {
+              try {
+                await host.activate(side, id);
+              } catch {}
+            }
+          }
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      } finally {
+        setSuppressAutoActivation(false);
+      }
+      if (!isLifecycleCurrent(generation) || isModeSwitchBarrierActive())
+        return { ok: false, error: "mode-switch-in-progress", superseded: true };
+    }
+    if (draft.organization) {
+      intents.push({ t: "setOrganization", organization: draft.organization });
+      for (const move of plannedMoves)
+        if (model.active.primary === move.key || model.active.secondary === move.key)
+          intents.push({ t: "activate", key: move.key, side: move.to });
+    }
     await dispatchBatch(intents);
     const committed = getModel();
     dlog("[owned-commit] committed", {
       primary: committed?.primary,
       secondary: committed?.secondary
     });
-    if (plannedMoves.length > 0 && typeof document !== "undefined") {
+    if (!draft.organization && plannedMoves.length > 0 && typeof document !== "undefined") {
       try {
         const drawer = await Promise.resolve().then(() => (init_secondary_drawer(), {}));
         setSuppressAutoActivation(true);
@@ -9149,7 +10724,7 @@ async function commitDraftToOwnedModel(draft, activeAtGestureStart, opts) {
                   await Promise.resolve().then(() => init_secondary());
                   await Promise.resolve().then(() => init_buttons());
                   const content = getSecondaryWrapper()?.querySelector(".sidebar-ux-panel-content");
-                  const rootPresent = !!content?.querySelector(`[data-canvas-moved="${cssEscape2(liveId)}"]`);
+                  const rootPresent = !!content?.querySelector(`[data-canvas-moved="${cssEscape3(liveId)}"]`);
                   if (!rootPresent) {
                     failed.push(move.key);
                     dwarn("[owned-commit] placement returned without secondary root", {
@@ -9190,7 +10765,48 @@ async function commitDraftToOwnedModel(draft, activeAtGestureStart, opts) {
         dwarn("[owned-commit] placement pass failed:", err);
       }
     }
-    if (!opts?.skipChrome) {
+    if (draft.organization) {
+      if (!isLifecycleCurrent(generation))
+        return { ok: false, error: "Canvas was disabled during the edit.", superseded: true };
+      const next = getModel();
+      await Promise.resolve();
+      if (!isLifecycleCurrent(generation))
+        return { ok: false, error: "Canvas was disabled during the edit.", superseded: true };
+      for (const move of plannedMoves) {
+        const liveId = host.resolve(move.key);
+        if (!liveId)
+          continue;
+        try {
+          if (move.to === "secondary") {
+            await applyMainMirrorMoveChrome(mirrorChrome.get(move.key) ?? { neighborBtn: null, reassertId: null }, liveId);
+          } else {
+            await applySecondaryNeighborHandoff(secondaryChrome.get(move.key) ?? { neighborBtn: null }, liveId);
+          }
+        } catch (err) {
+          dwarn("[owned-commit] chrome handoff failed for", move.key, String(err));
+        }
+        if (!isLifecycleCurrent(generation))
+          return { ok: false, error: "Canvas was disabled during the edit.", superseded: true };
+      }
+      for (const side of ["primary", "secondary"]) {
+        if (next?.folderBrowser?.[side]) {
+          if (next.drawers[side].open)
+            commandDrawerOpen(side, true);
+          continue;
+        }
+        if (side === "secondary") {
+          const key = next?.active.secondary;
+          const id = key ? host.resolve(key) : null;
+          if (id && (plannedMoves.length || model.folderBrowser?.secondary)) {
+            await host.activate("secondary", id);
+            if (!isLifecycleCurrent(generation))
+              return { ok: false, error: "Canvas was disabled during the edit.", superseded: true };
+          }
+        }
+        if (next?.drawers[side].open)
+          commandDrawerOpen(side, true);
+      }
+    } else if (!opts?.skipChrome) {
       for (const move of plannedMoves) {
         const liveId = host.resolve(move.key);
         if (!liveId)
@@ -9240,7 +10856,7 @@ function readVisibleTabIdsFromList(list) {
   for (const el of Array.from(list.querySelectorAll('button[data-tab-id], button.sidebar-ux-main-tab-mirror-btn, button[class*="tabBtnExtension"]'))) {
     if (isSettingsButton(el))
       continue;
-    if (el.style?.display === "none")
+    if (el.style?.display === "none" || el.getAttribute("aria-hidden") === "true" || el.hasAttribute?.("data-canvas-folder-member"))
       continue;
     const hasAttr = el.getAttribute("data-tab-id") !== null;
     const id = buttonTabId(el);
@@ -9280,23 +10896,146 @@ var init_live_tab_order = __esm(() => {
   _titleResolvedLogged = new Set;
 });
 
-// node_modules/preact/jsx-runtime/dist/jsxRuntime.module.js
-function u3(e, t, n, o, i, u) {
-  t || (t = {});
-  var a, c, p = t;
-  if ("ref" in p)
-    for (c in p = {}, t)
-      c == "ref" ? a = t[c] : p[c] = t[c];
-  var l2 = { type: e, props: p, key: n, ref: a, __k: null, __: null, __b: 0, __e: null, __c: null, constructor: undefined, __v: --f3, __i: -1, __u: 0, __source: i, __self: u };
-  if (typeof e == "function" && (a = e.defaultProps))
-    for (c in a)
-      p[c] === undefined && (p[c] = a[c]);
-  return l.vnode && l.vnode(l2), l2;
+// src/tabs/adopt-host-hidden.ts
+async function readHostHiddenIds(signal) {
+  return normalizeHiddenIds(await readHostHiddenTabIds(signal));
 }
-var f3 = 0;
-var init_jsxRuntime_module = __esm(() => {
-  init_preact_module();
-  init_preact_module();
+async function waitForHostTabs(ids, live, rewriteHost, hideInModel = true) {
+  const pending = new Set(ids);
+  const started = Date.now();
+  const rewrites = [...HOST_REWRITE_AT_MS];
+  let resolvedAny = false;
+  while (pending.size > 0 && live() && Date.now() - started < MODEL_HIDE_TIMEOUT_MS) {
+    await new Promise((resolve) => setTimeout(resolve, MODEL_HIDE_POLL_MS));
+    if (!live())
+      return;
+    await Promise.resolve().then(() => init_dispatch());
+    const host = getHost();
+    const model = getModel();
+    if (!host || !model)
+      continue;
+    const intents = [];
+    for (const id of pending) {
+      const key = host.findKey(id);
+      if (!key)
+        continue;
+      pending.delete(id);
+      resolvedAny = true;
+      if (hideInModel && !model.hidden.includes(key))
+        intents.push({ t: "setHidden", key, hidden: true });
+    }
+    if (intents.length > 0) {
+      try {
+        await dispatchBatch(intents);
+      } catch (err) {
+        dlog("[tabs] adopt host hidden: model hide failed", String(err));
+      }
+    }
+    if (!resolvedAny && rewrites.length > 0 && Date.now() - started >= rewrites[0]) {
+      rewrites.shift();
+      dlog("[tabs] adopt host hidden: tabs not rendered yet, writing the cleared list again");
+      await rewriteHost();
+    }
+  }
+  if (pending.size > 0)
+    dlog("[tabs] adopt host hidden: not rendered", { ids: [...pending] });
+}
+async function unhideInModel(ids, live) {
+  const pending = new Set(ids);
+  const started = Date.now();
+  while (pending.size > 0 && live() && Date.now() - started < MODEL_HIDE_TIMEOUT_MS) {
+    await Promise.resolve().then(() => init_dispatch());
+    const host = getHost();
+    const model = getModel();
+    if (host && model) {
+      const intents = [];
+      for (const id of pending) {
+        const key = host.findKey(id);
+        if (!key)
+          continue;
+        pending.delete(id);
+        if (model.hidden.includes(key))
+          intents.push({ t: "setHidden", key, hidden: false });
+      }
+      if (intents.length > 0) {
+        try {
+          await dispatchBatch(intents);
+        } catch (err) {
+          dlog("[tabs] unhide tabs unhidden while off: model update failed", String(err));
+        }
+      }
+    }
+    if (pending.size === 0)
+      break;
+    await new Promise((resolve) => setTimeout(resolve, MODEL_HIDE_POLL_MS));
+  }
+}
+function startHostHiddenAdoption(deps) {
+  const generation = currentLifecycleGeneration();
+  const controller = new AbortController;
+  const live = () => !controller.signal.aborted && isLifecycleCurrent(generation);
+  (async () => {
+    await _pendingReturn;
+    if (!live() || deps.unhideVanillaTabs())
+      return;
+    const hostIds = await readHostHiddenIds(controller.signal);
+    if (!live() || deps.unhideVanillaTabs())
+      return;
+    let returned = null;
+    try {
+      returned = await readHostReturnedHiddenTabIds(controller.signal);
+    } catch {
+      returned = null;
+    }
+    if (!live() || deps.unhideVanillaTabs())
+      return;
+    if (hostIds.length === 0 && returned === null)
+      return;
+    const hostSet = new Set(hostIds);
+    const unhidden = (returned ?? []).filter((id) => !hostSet.has(id));
+    const unhiddenSet = new Set(unhidden);
+    setCanvasHiddenTabIds(mergeHiddenTabIdLists(getCanvasHiddenTabIds().filter((id) => !unhiddenSet.has(id)), hostIds));
+    const ok = await writeHostHiddenIds([], controller.signal, null);
+    if (!live())
+      return;
+    dlog("[tabs] adopted Lumiverse hidden tabs", { ids: hostIds, unhidden, clearedHost: ok });
+    if (unhidden.length > 0)
+      unhideInModel(unhidden, live);
+    if (hostIds.length === 0)
+      return;
+    try {
+      syncHiddenTabsFromHost();
+    } catch (err) {
+      dlog("[tabs] adopt host hidden: sync failed", String(err));
+    }
+    if (ok) {
+      await waitForHostTabs(hostIds, live, () => writeHostHiddenIds([], controller.signal));
+    }
+  })().catch((err) => dlog("[tabs] adopt host hidden failed", String(err)));
+  return () => controller.abort();
+}
+function returnHiddenTabsToHost(deps) {
+  if (deps.unhideVanillaTabs())
+    return;
+  const ids = getCanvasHiddenTabIds().filter((id) => !isCoreTabId(id));
+  if (ids.length === 0)
+    return;
+  _pendingReturn = writeHostHiddenIds(ids, undefined, ids).then((ok) => {
+    dlog("[tabs] returned hidden tabs to Lumiverse", { ids, ok });
+  }, () => {
+    return;
+  });
+}
+var _pendingReturn, writeHostHiddenIds, MODEL_HIDE_POLL_MS = 150, MODEL_HIDE_TIMEOUT_MS = 15000, HOST_REWRITE_AT_MS;
+var init_adopt_host_hidden = __esm(() => {
+  init_host_settings();
+  init_core_tabs();
+  init_log();
+  init_canvas_hidden();
+  init_hidden_tabs();
+  _pendingReturn = Promise.resolve();
+  writeHostHiddenIds = writeHostHiddenTabIds;
+  HOST_REWRITE_AT_MS = [1500, 4000, 8000];
 });
 
 // src/tabs/unhide-vanilla.ts
@@ -9364,14 +11103,14 @@ function startUnhideVanillaTabs() {
   const check = () => {
     if (stopped || !isLifecycleCurrent(generation))
       return;
-    let hostSettings;
+    let hostHiddenRaw;
     try {
-      hostSettings = refreshHostDrawerSettings();
+      hostHiddenRaw = readLiveHostHiddenTabIds() ?? refreshHostDrawerSettings()?.hiddenTabIds;
     } catch (err) {
       dlog("[tabs] refresh host settings for unhide failed", String(err));
       return;
     }
-    const hostHidden = normalizeHiddenIds(hostSettings?.hiddenTabIds);
+    const hostHidden = normalizeHiddenIds(hostHiddenRaw);
     for (const id of hostHidden)
       pendingModelUnhideIds.add(id);
     if (hostHidden.length > 0) {
@@ -9381,7 +11120,7 @@ function startUnhideVanillaTabs() {
         dlog("[tabs] sync hidden tabs during unhide failed", String(err));
       }
       try {
-        if (isHostDrawerSettingsWritable() && patchHostDrawerSettings({ hiddenTabIds: [] })) {
+        if (writeLiveHostHiddenTabIds([]) || isHostDrawerSettingsWritable() && patchHostDrawerSettings({ hiddenTabIds: [] })) {
           dlog("[tabs] cleared Lumiverse hidden-tab list via store");
           reconcileOwnedHiddenTabs();
           return;
@@ -9397,6 +11136,7 @@ function startUnhideVanillaTabs() {
         request.then((ok) => {
           if (ok && !stopped && isLifecycleCurrent(generation)) {
             dlog("[tabs] cleared Lumiverse hidden-tab list via settings API");
+            Promise.resolve().then(() => (init_adopt_host_hidden(), {})).then((m) => waitForHostTabs(hostHidden, () => !stopped && isLifecycleCurrent(generation), () => writeHostDrawerSettingsViaApi({ hiddenTabIds: [] }), false));
           }
         }).finally(() => {
           if (apiWrite === controller) {
@@ -9417,12 +11157,12 @@ function startUnhideVanillaTabs() {
       check();
       let latest;
       try {
-        latest = refreshHostDrawerSettings();
+        latest = readLiveHostHiddenTabIds() ?? refreshHostDrawerSettings()?.hiddenTabIds;
       } catch (err) {
         dlog("[tabs] refresh host settings before Configure failed", String(err));
         return;
       }
-      if (normalizeHiddenIds(latest?.hiddenTabIds).length === 0) {
+      if (normalizeHiddenIds(latest).length === 0) {
         await waitForPaint();
         return;
       }
@@ -9461,6 +11201,10 @@ function startUnhideVanillaTabs() {
   _activeStop = stop;
   check();
   timer = setInterval(check, CHECK_INTERVAL_MS);
+  readHostDrawerSettingsViaApi().then(() => {
+    if (!stopped && isLifecycleCurrent(generation))
+      check();
+  });
   return stop;
 }
 var CHECK_INTERVAL_MS = 1000, CONFIGURE_READY_TIMEOUT_MS = 3500, _activeStop = null, _ensureBeforeConfigure = null;
@@ -9469,6 +11213,72 @@ var init_unhide_vanilla = __esm(() => {
   init_log();
   init_canvas_hidden();
   init_hidden_tabs();
+});
+
+// src/persist/session-sync.ts
+function getLayoutRev() {
+  return _layoutRev;
+}
+function setLayoutRev(rev) {
+  if (typeof rev === "string")
+    _layoutRev = rev;
+}
+function isSessionStale() {
+  return _stale;
+}
+function markSessionStale(reason) {
+  if (_stale)
+    return;
+  _stale = true;
+  console.warn(`[canvas] layout changed in another window (${reason}); this page stops saving the layout until it reloads`);
+  showStaleNotice();
+}
+function showStaleNotice() {
+  if (typeof document === "undefined" || !document.body || _notice)
+    return;
+  const box = document.createElement("div");
+  box.className = "canvas-session-stale-notice";
+  box.setAttribute("role", "alert");
+  box.style.cssText = [
+    "position:fixed",
+    "left:50%",
+    "bottom:16px",
+    "transform:translateX(-50%)",
+    "z-index:2147483000",
+    "display:flex",
+    "gap:12px",
+    "align-items:center",
+    "max-width:calc(100vw - 32px)",
+    "padding:10px 14px",
+    "border-radius:10px",
+    "background:rgba(20,20,24,0.95)",
+    "color:#fff",
+    "font:13px/1.4 system-ui,sans-serif",
+    "box-shadow:0 6px 24px rgba(0,0,0,0.35)"
+  ].join(";");
+  const text = document.createElement("span");
+  text.textContent = "Canvas layout changed in another window. Reload to see it; changes made here are not saved until you do.";
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.textContent = "Reload";
+  btn.style.cssText = "flex:none;padding:4px 12px;border-radius:6px;border:0;background:#fff;color:#111;font:inherit;cursor:pointer";
+  btn.addEventListener("click", () => {
+    location.reload();
+  });
+  box.append(text, btn);
+  document.body.appendChild(box);
+  _notice = box;
+}
+function bindSessionSync() {
+  return () => {
+    _notice?.remove();
+    _notice = null;
+  };
+}
+var SESSION_ID, _layoutRev = null, _stale = false, _notice = null;
+var init_session_sync = __esm(() => {
+  init_new_id();
+  SESSION_ID = uuidV4FromRandomValues();
 });
 
 // src/persist/layout-repo.ts
@@ -9518,6 +11328,7 @@ function loadLayoutFromDisk() {
         const result = payload && typeof payload === "object" && "result" in payload ? payload.result : null;
         if (result && typeof result === "object" && (result.status === "ok" || result.status === "empty" || result.status === "error")) {
           bootStep(`layout-load-resolved`, `attempt ${attempts} after ${Date.now() - startedAt}ms (${result.status})`);
+          setLayoutRev(payload.rev);
           resolve(result);
         } else {
           resolve({ status: "error", reason: "malformed response" });
@@ -9556,6 +11367,8 @@ function saveLayoutToDisk(layout) {
     return Promise.resolve({ status: "error", reason: "no backend" });
   if (!_armed)
     return Promise.resolve({ status: "error", reason: "not armed" });
+  if (isSessionStale())
+    return Promise.resolve({ status: "error", reason: "stale session" });
   const id = ++_saveCounter;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -9565,7 +11378,14 @@ function saveLayoutToDisk(layout) {
       }
     }, 5000);
     _pendingSaves.set(id, { resolve, reject, timer });
-    ctx.sendToBackend({ type: "SAVE_LAYOUT", layout, saveId: id });
+    const baseRev = getLayoutRev();
+    ctx.sendToBackend({
+      type: "SAVE_LAYOUT",
+      layout,
+      saveId: id,
+      sessionId: SESSION_ID,
+      ...baseRev !== null ? { baseRev } : {}
+    });
   });
 }
 function __resolveLayoutSave(saveId, result) {
@@ -9583,18 +11403,31 @@ function bindLayoutSaveResultBridge() {
   return ctx.onBackendMessage((payload) => {
     if (!payload || payload.type !== "SAVE_LAYOUT_RESULT")
       return;
+    if (typeof payload.sessionId === "string" && payload.sessionId !== SESSION_ID)
+      return;
     const saveId = typeof payload.saveId === "number" ? payload.saveId : 0;
     const result = payload.result;
+    if (!_pendingSaves.has(saveId))
+      return;
+    if (result && typeof result === "object" && result.status === "conflict") {
+      markSessionStale("save refused");
+      __resolveLayoutSave(saveId, { status: "error", reason: "conflict" });
+      return;
+    }
     if (result && typeof result === "object" && (result.status === "ok" || result.status === "error")) {
-      __resolveLayoutSave(saveId, result);
+      if (result.status === "ok")
+        setLayoutRev(result.rev);
+      __resolveLayoutSave(saveId, result.status === "ok" ? { status: "ok", data: undefined } : result);
     }
   });
 }
-var BOOT_LOAD_WINDOW_MS = 15000, BOOT_LOAD_INTERVAL_MS = 1000, _windowMs, _intervalMs, _ctx = null, _armed = false, _saveCounter = 0, _pendingSaves;
+var BOOT_LOAD_WINDOW_MS = 15000, BOOT_LOAD_INTERVAL_MS = 1000, _windowMs, _intervalMs, _ctx = null, _armed = false, _saveCounter, _pendingSaves;
 var init_layout_repo = __esm(() => {
   init_boot_diag();
+  init_session_sync();
   _windowMs = BOOT_LOAD_WINDOW_MS;
   _intervalMs = BOOT_LOAD_INTERVAL_MS;
+  _saveCounter = Math.floor(Math.random() * 1e9);
   _pendingSaves = new Map;
 });
 
@@ -9781,21 +11614,21 @@ function findHostTabButton(tabId) {
   const sidebar = document.querySelector('[data-spindle-mount="sidebar"]');
   if (!sidebar)
     return null;
-  const exact = sidebar.querySelector(`button[data-tab-id="${cssEscape(tabId)}"]`);
+  const exact = sidebar.querySelector(`button[data-tab-id="${cssEscape2(tabId)}"]`);
   if (exact)
     return exact;
-  const title = sidebar.querySelector(`button[title="${cssEscape(tabId)}"]`);
+  const title = sidebar.querySelector(`button[title="${cssEscape2(tabId)}"]`);
   if (title)
     return title;
   if (tabId.includes(":")) {
     const bare = tabId.replace(/:\d+$/, "").split(":").pop();
     if (bare) {
-      return sidebar.querySelector(`button[data-tab-id="${cssEscape(bare)}"]`);
+      return sidebar.querySelector(`button[data-tab-id="${cssEscape2(bare)}"]`);
     }
   }
   return null;
 }
-function cssEscape(s) {
+function cssEscape2(s) {
   if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
     return CSS.escape(s);
   }
@@ -9850,6 +11683,17 @@ function buildModelFromLayout(layout, findKey, side) {
       appendOnce(secondary, key);
     }
   }
+  const organization = layout.organization ? sanitizeOrganization(layout.organization) : undefined;
+  if (organization) {
+    for (const side of ["primary", "secondary"])
+      for (const ref of references(organization[side])) {
+        if (!ref.key)
+          continue;
+        const key = resolveStoredId(ref.key, findKey) ?? ref.key;
+        if (key)
+          appendOnce(side === "primary" ? primary : secondary, key);
+      }
+  }
   const hidden = [];
   for (const storedId of layout.hiddenTabIds ?? []) {
     const key = resolveStoredId(storedId, findKey);
@@ -9871,6 +11715,13 @@ function buildModelFromLayout(layout, findKey, side) {
       closed.push(key);
     }
   }
+  for (const [field, target] of [["hidden", hidden], ["menuHidden", menuHidden], ["closed", closed]]) {
+    for (const stored of layout.leafState?.[field] ?? []) {
+      const key = resolveStoredId(stored, findKey) ?? stored;
+      if ((primary.includes(key) || secondary.includes(key)) && !target.includes(key))
+        target.push(key);
+    }
+  }
   const activePrimaryCandidate = layout.primary?.tabId ? resolveStoredId(layout.primary.tabId, findKey) : null;
   const activeSecondaryCandidate = layout.secondary?.activeTabId ? resolveStoredId(layout.secondary.activeTabId, findKey) : null;
   const activePrimary = activePrimaryCandidate && primary.includes(activePrimaryCandidate) && !hidden.includes(activePrimaryCandidate) && !closed.includes(activePrimaryCandidate) ? activePrimaryCandidate : null;
@@ -9879,7 +11730,19 @@ function buildModelFromLayout(layout, findKey, side) {
   const primaryWidth = layout.primary?.width ?? 420;
   const secondaryOpen = layout.secondary?.open ?? false;
   const secondaryWidth = layout.secondary?.width ?? 420;
-  return {
+  const restored = {
+    ...organization ? { organization } : {},
+    ...layout.folderBrowser ? { folderBrowser: layout.folderBrowser } : {},
+    ...layout.rememberedLeaf ? { rememberedLeaf: Object.fromEntries(["primary", "secondary"].map((side) => {
+      const key = layout.rememberedLeaf?.[side];
+      return [side, key ? resolveStoredId(key, findKey) ?? key : null];
+    })) } : {},
+    closeHidden: layout.closeHidden ? layout.closeHidden.map((key) => resolveStoredId(key, findKey) ?? key).filter((key) => hidden.includes(key)) : hidden.filter((key) => closed.includes(key)),
+    ...layout.nativeAddresses ? { nativeAddresses: layout.nativeAddresses } : {},
+    ...layout.nativeOrganizationBaseline ? { nativeOrganizationBaseline: layout.nativeOrganizationBaseline } : {}
+  };
+  let result = {
+    ...restored,
     version: 2,
     primary,
     secondary,
@@ -9896,10 +11759,29 @@ function buildModelFromLayout(layout, findKey, side) {
     },
     side: layout.drawerSide ?? side ?? "left"
   };
+  if (result.organization)
+    result = { ...result, organization: normalizeOrganization(result) };
+  const selected = { ...result.folderBrowser ?? { primary: null, secondary: null } };
+  for (const side of ["primary", "secondary"]) {
+    if (!selected[side])
+      continue;
+    if (folderFor(result, side, selected[side]))
+      result = { ...result, active: { ...result.active, [side]: null } };
+    else {
+      selected[side] = null;
+      const remembered = result.rememberedLeaf?.[side];
+      const fallback = remembered && result[side].includes(remembered) && !hidden.includes(remembered) && !closed.includes(remembered) ? remembered : result[side].find((key) => !hidden.includes(key) && !closed.includes(key)) ?? null;
+      result = { ...result, active: { ...result.active, [side]: fallback } };
+    }
+  }
+  if (layout.folderBrowser)
+    result = { ...result, folderBrowser: selected };
+  return result;
 }
 function serializeModelToSingleLayout(model, resolve, version) {
   return {
     version,
+    ...organizationFields(model, resolve),
     primary: {
       open: model.drawers.primary.open,
       width: model.drawers.primary.width,
@@ -9907,6 +11789,7 @@ function serializeModelToSingleLayout(model, resolve, version) {
     },
     secondary: { open: false, width: 420, activeTabId: undefined },
     detachedTabs: [],
+    ...model.organization ? { organization: { version: 1, primary: [...organizationFor(model).primary, ...organizationFor(model).secondary], secondary: [] }, folderBrowser: { primary: model.folderBrowser?.primary ?? model.folderBrowser?.secondary ?? null, secondary: null } } : {},
     tabOrder: resolveList([...model.primary, ...model.secondary], resolve),
     hiddenTabIds: model.hidden.map((key) => resolve(key)).filter(Boolean),
     menuHiddenTabIds: model.menuHidden.map((key) => resolve(key)).filter(Boolean),
@@ -9924,6 +11807,7 @@ function foldLayoutToSingleShape(layout) {
   }
   return {
     ...layout,
+    ...layout.organization ? { organization: { version: 1, primary: [...layout.organization.primary, ...layout.organization.secondary], secondary: [] }, folderBrowser: { primary: layout.folderBrowser?.primary ?? layout.folderBrowser?.secondary ?? null, secondary: null } } : {},
     secondary: { open: false, width: 420, activeTabId: undefined },
     detachedTabs: [],
     tabOrder: order
@@ -9982,6 +11866,7 @@ function serializeModelToLayout(model, resolve, version) {
   const hiddenTabIds = model.hidden.map((key) => resolve(key)).filter(Boolean);
   return {
     version,
+    ...organizationFields(model, resolve),
     primary: {
       open: model.drawers.primary.open,
       width: model.drawers.primary.width,
@@ -10002,6 +11887,21 @@ function serializeModelToLayout(model, resolve, version) {
 }
 function resolveList(keys, resolve) {
   return keys.map((key) => resolve(key)).filter(Boolean);
+}
+function organizationFields(model, resolve) {
+  const nativeAddresses = { ...model.nativeAddresses };
+  for (const key of [...model.primary, ...model.secondary]) {
+    const id = resolve(key);
+    if (id)
+      nativeAddresses[key] = id;
+  }
+  return {
+    ...model.organization ? { nativeOrganizationProjection: JSON.stringify(projectNativeOrganization(normalizeOrganization(model), (key) => resolve(key) ?? nativeAddresses[key] ?? null)), nativeAddresses, organization: normalizeOrganization(model), leafState: { hidden: model.hidden, menuHidden: model.menuHidden, closed: model.closed } } : {},
+    ...model.folderBrowser ? { folderBrowser: model.folderBrowser } : {},
+    ...model.rememberedLeaf ? { rememberedLeaf: model.rememberedLeaf } : {},
+    ...model.closeHidden ? { closeHidden: model.closeHidden } : {},
+    ...model.nativeOrganizationBaseline ? { nativeOrganizationBaseline: model.nativeOrganizationBaseline } : {}
+  };
 }
 var init_layout_model = () => {};
 
@@ -10138,8 +12038,16 @@ function osEntrySlotHasTabs() {
   return layoutHasTabs(entryOsSlot());
 }
 function osExitSlotHasTabs() {
-  const slot = getSettings().secondSidebarEnabled ? getDualLayoutSlot() : getSingleLayoutSlot();
-  return layoutHasTabs(slot);
+  return layoutHasTabs(exitNonOsSlot().slot);
+}
+function exitNonOsSlot() {
+  if (getSettings().secondSidebarEnabled) {
+    const dual = getDualLayoutSlot();
+    if (dual && Array.isArray(dual.detachedTabs) && dual.detachedTabs.length > 0) {
+      return { slot: dual, mode: "dual" };
+    }
+  }
+  return { slot: getSingleLayoutSlot() ?? null, mode: "single" };
 }
 async function runOsEnable() {
   setPersistOsOverride(true);
@@ -10195,8 +12103,7 @@ async function runOsDisable() {
     await withModeSwitchBarrier(async () => {
       snapshotOsSlotFromLive();
       cancelLayoutSave();
-      const dual = getSettings().secondSidebarEnabled;
-      const slot = dual ? getDualLayoutSlot() : getSingleLayoutSlot();
+      const { slot, mode } = exitNonOsSlot();
       const host = getHost();
       const hasTabs = !!slot && ((slot.detachedTabs?.length ?? 0) > 0 || (slot.tabOrder?.length ?? 0) > 0);
       if (slot && host && hasTabs) {
@@ -10204,7 +12111,7 @@ async function runOsDisable() {
         if (!result.ok) {
           dwarn(`[os] disable restore partial: ${result.reason ?? "unknown"}`);
         } else {
-          dlog("[os] disable: non-OS slot restored", { mode: dual ? "dual" : "single" });
+          dlog("[os] disable: non-OS slot restored", { mode });
         }
       }
       const after = getModel();
@@ -11425,6 +13332,8 @@ function installDragOnButton(btn) {
   const onPointerDown = (e) => {
     if (!_active2)
       return;
+    if (getModel()?.organization)
+      return;
     if (!isLiveTabListDndAllowed())
       return;
     if (e.button !== 0)
@@ -11560,6 +13469,7 @@ var init_tab_list_dnd = __esm(() => {
   init_secondary();
   init_buttons();
   init_mobile_exclusion();
+  init_dispatch();
   init_handles();
   init_log();
   init_live_tab_order();
@@ -12403,7 +14313,15 @@ function injectModalStyles() {
       flex-direction: column;
       gap: 4px;
     }
+    .canvas-configure-tabs-section-heading {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-width: 0;
+    }
     .canvas-configure-tabs-section-title {
+      min-width: 0;
       margin: 0;
       font-size: calc(12px * var(--lumiverse-font-scale, 1));
       font-weight: 700;
@@ -12451,14 +14369,13 @@ function injectModalStyles() {
       color: var(--lumiverse-text, #eee);
       font-family: var(--lumiverse-font-family, sans-serif);
       opacity: 1;
-      will-change: left, top;
+      will-change: transform;
       cursor: grabbing;
     }
     /* Drop settle: floating clone eases into its destination row slot (matches live tab-list DnD). */
     .canvas-configure-tabs-overlay-clone.canvas-configure-tabs-overlay-settling {
       transition:
-        left ${SETTLE_DURATION_MS2}ms cubic-bezier(0.25, 1, 0.5, 1),
-        top ${SETTLE_DURATION_MS2}ms cubic-bezier(0.25, 1, 0.5, 1),
+        transform ${SETTLE_DURATION_MS2}ms cubic-bezier(0.25, 1, 0.5, 1),
         box-shadow ${SETTLE_DURATION_MS2}ms ease,
         opacity ${SETTLE_DURATION_MS2}ms ease !important;
       box-shadow: 0 2px 8px -2px rgba(0, 0, 0, 0.35);
@@ -12486,7 +14403,7 @@ function injectModalStyles() {
        row reads as absent; dimming keeps the disabled cue. Core rows are
        never hidden, so .row-locked keeps its tinted background. */
     .canvas-configure-tabs-row.row-hidden {
-      background: transparent;
+      background: var(--lumiverse-bg, #1a1a2e);
       opacity: 0.6;
     }
     /* Invisible slot holder while the floating clone is the visible row
@@ -12758,6 +14675,7 @@ function injectModalStyles() {
       }
     }
   `;
+  style.textContent += ORGANIZATION_EDITOR_CSS;
   document.head.appendChild(style);
 }
 function detachDragListeners() {
@@ -12774,6 +14692,10 @@ function detachDragListeners() {
   document.body.style.cursor = "";
 }
 function cancelOverlaySettle2() {
+  if (_settleCompletion) {
+    _settleCompletion();
+    return;
+  }
   if (_settleTimer2 !== null) {
     clearTimeout(_settleTimer2);
     _settleTimer2 = null;
@@ -12798,13 +14720,13 @@ function animateOverlaySettle2(destLeft, destTop) {
   const overlay = _dragOverlay;
   if (!overlay)
     return Promise.resolve();
-  const curLeft = parseFloat(overlay.style.left) || 0;
-  const curTop = parseFloat(overlay.style.top) || 0;
+  const current = overlay.style.transform.match(/translate3d\((-?[\d.]+)px,\s*(-?[\d.]+)px/);
+  const curLeft = current ? Number(current[1]) : 0;
+  const curTop = current ? Number(current[2]) : 0;
   const dx = destLeft - curLeft;
   const dy = destTop - curTop;
   if (Math.hypot(dx, dy) < SETTLE_MIN_DISTANCE_PX2) {
-    overlay.style.left = `${destLeft}px`;
-    overlay.style.top = `${destTop}px`;
+    overlay.style.transform = `translate3d(${destLeft}px, ${destTop}px, 0)`;
     return Promise.resolve();
   }
   return new Promise((resolve) => {
@@ -12813,6 +14735,7 @@ function animateOverlaySettle2(destLeft, destTop) {
       if (done)
         return;
       done = true;
+      _settleCompletion = null;
       overlay.removeEventListener("transitionend", onEnd);
       if (_settleTimer2 !== null) {
         clearTimeout(_settleTimer2);
@@ -12823,21 +14746,22 @@ function animateOverlaySettle2(destLeft, destTop) {
     const onEnd = (e) => {
       if (e.target !== overlay)
         return;
-      if (e.propertyName && e.propertyName !== "left" && e.propertyName !== "top")
+      if (e.propertyName && e.propertyName !== "transform")
         return;
       finish();
     };
     _settling = true;
+    _settleCompletion = finish;
     overlay.addEventListener("transitionend", onEnd);
     overlay.classList.add("canvas-configure-tabs-overlay-settling");
     overlay.offsetWidth;
-    overlay.style.left = `${destLeft}px`;
-    overlay.style.top = `${destTop}px`;
+    overlay.style.transform = `translate3d(${destLeft}px, ${destTop}px, 0)`;
     _settleTimer2 = setTimeout(finish, SETTLE_DURATION_MS2 + 40);
   });
 }
 function cloneConfigureDraft(d) {
   return {
+    ...d.organization ? { organization: d.organization } : {},
     drawerSide: d.drawerSide,
     primaryIds: [...d.primaryIds],
     secondaryIds: [...d.secondaryIds],
@@ -12849,6 +14773,10 @@ function cloneConfigureDraft(d) {
 function clearDragState2() {
   cancelOverlaySettle2();
   stopAutoScroll();
+  if (_dragRafId !== null) {
+    cancelAnimationFrame(_dragRafId);
+    _dragRafId = null;
+  }
   if (_dragOverlay) {
     _dragOverlay.remove();
     _dragOverlay = null;
@@ -12861,13 +14789,27 @@ function clearDragState2() {
         r.style.transition = "";
       }
     }
+    for (const el of document.querySelectorAll("[data-organization-drag-id]")) {
+      if (el.getAttribute("data-organization-drag-id") !== _dragTabId)
+        continue;
+      el.classList.remove("canvas-organization-dragging");
+      el.style.transform = "";
+      el.style.transition = "";
+    }
   }
+  if (_organizationFolderDwell !== null) {
+    clearTimeout(_organizationFolderDwell);
+    _organizationFolderDwell = null;
+  }
+  _organizationFolderDwellId = null;
   detachDragListeners();
   _dragActive = false;
   _lastDropTarget = null;
   _flipRects = null;
   _dragTabId = null;
   _dragFromSide = null;
+  _organizationDragId = null;
+  _organizationDropTargetKey = null;
   _dragDraftSnapshot = null;
   _settling = false;
   document.body.style.userSelect = "";
@@ -12961,7 +14903,10 @@ function autoScrollFrame() {
     return;
   }
   container.scrollTop += dir * speed;
-  runHitTestAndReorder(_lastPointerX, _lastPointerY);
+  if (_organizationDragId)
+    runOrganizationDragHitTest(_lastPointerX, _lastPointerY);
+  else
+    runHitTestAndReorder(_lastPointerX, _lastPointerY);
   updateAutoScroll(_lastPointerX, _lastPointerY);
 }
 function runHitTestAndReorder(x, y) {
@@ -12976,6 +14921,27 @@ function runHitTestAndReorder(x, y) {
   _lastDropTarget = target_;
   performDragMove(_dragTabId, target_.side, target_.index);
 }
+function positionConfigureDragOverlay(x, y) {
+  _lastPointerX = x;
+  _lastPointerY = y;
+  if (_dragOverlay) {
+    _dragOverlay.style.transform = `translate3d(${x - _dragOffsetX}px, ${y - _dragOffsetY}px, 0)`;
+  }
+}
+function scheduleConfigureDragFrame() {
+  if (_dragRafId !== null)
+    return;
+  _dragRafId = requestAnimationFrame(() => {
+    _dragRafId = null;
+    if (!_dragActive || _settling)
+      return;
+    updateAutoScroll(_lastPointerX, _lastPointerY);
+    if (_organizationDragId)
+      runOrganizationDragHitTest(_lastPointerX, _lastPointerY);
+    else
+      runHitTestAndReorder(_lastPointerX, _lastPointerY);
+  });
+}
 function snapshotFLIPRects() {
   const rects = new Map;
   for (const el of document.querySelectorAll(".canvas-configure-tabs-row")) {
@@ -12986,8 +14952,14 @@ function snapshotFLIPRects() {
   return rects;
 }
 function applyFLIP2(prevRects, excludeTabId) {
+  const generation = ++_tabFlipGeneration;
   const animated = [];
   const rows = document.querySelectorAll(".canvas-configure-tabs-row");
+  for (const el of rows) {
+    const node = el;
+    node.style.removeProperty("transition");
+    node.style.removeProperty("transform");
+  }
   for (const el of rows) {
     const id = el.getAttribute("data-tab-id");
     if (!id || id === excludeTabId || !prevRects.has(id))
@@ -13006,16 +14978,264 @@ function applyFLIP2(prevRects, excludeTabId) {
     return;
   document.body.offsetHeight;
   requestAnimationFrame(() => {
+    if (generation !== _tabFlipGeneration)
+      return;
     for (const node of animated) {
       node.style.transition = "transform 200ms cubic-bezier(0.25, 1, 0.5, 1)";
       node.style.transform = "";
     }
     setTimeout(() => {
+      if (generation !== _tabFlipGeneration)
+        return;
       for (const node of animated) {
         node.style.transition = "";
       }
     }, 220);
   });
+}
+function snapshotOrganizationFLIPRects() {
+  const rects = new Map;
+  for (const el of document.querySelectorAll("[data-organization-drag-id]")) {
+    const id = el.getAttribute("data-organization-drag-id");
+    if (id)
+      rects.set(id, el.getBoundingClientRect());
+  }
+  return rects;
+}
+function applyOrganizationFLIP(prevRects, excludeId) {
+  const generation = ++_organizationFlipGeneration;
+  const current = Array.from(document.querySelectorAll("[data-organization-drag-id]"));
+  for (const node of current) {
+    node.style.removeProperty("transition");
+    node.style.removeProperty("transform");
+    _organizationFlipTokens.delete(node);
+  }
+  const nextRects = new Map;
+  for (const el of current) {
+    const id = el.getAttribute("data-organization-drag-id");
+    if (id)
+      nextRects.set(id, el.getBoundingClientRect());
+  }
+  const animated = [];
+  for (const node of current) {
+    const id = node.getAttribute("data-organization-drag-id");
+    if (!id || id === excludeId || !prevRects.has(id))
+      continue;
+    const prev = prevRects.get(id), curr = nextRects.get(id);
+    const dx = prev.left - curr.left, dy = prev.top - curr.top;
+    if (Math.abs(dx) <= 0.5 && Math.abs(dy) <= 0.5)
+      continue;
+    let parent = node.parentElement?.closest("[data-organization-drag-id]") ?? null;
+    let carriedByMovingFolder = false;
+    while (parent) {
+      const parentId = parent.getAttribute("data-organization-drag-id");
+      const before = parentId ? prevRects.get(parentId) : null;
+      const after = parentId ? nextRects.get(parentId) : null;
+      if (before && after && (Math.abs(before.left - after.left) > 0.5 || Math.abs(before.top - after.top) > 0.5)) {
+        carriedByMovingFolder = true;
+        break;
+      }
+      parent = parent.parentElement?.closest("[data-organization-drag-id]") ?? null;
+    }
+    if (carriedByMovingFolder)
+      continue;
+    node.style.transition = "none";
+    node.style.transform = `translate(${dx}px, ${dy}px)`;
+    animated.push(node);
+  }
+  if (!animated.length)
+    return;
+  document.body.offsetHeight;
+  requestAnimationFrame(() => {
+    if (generation !== _organizationFlipGeneration)
+      return;
+    for (const node of animated) {
+      _organizationFlipTokens.set(node, generation);
+      node.style.transition = "transform 200ms cubic-bezier(0.25, 1, 0.5, 1)";
+      node.style.transform = "";
+      setTimeout(() => {
+        if (_organizationFlipTokens.get(node) !== generation)
+          return;
+        node.style.transition = "";
+        _organizationFlipTokens.delete(node);
+      }, 220);
+    }
+  });
+}
+function organizationDragSurface(id) {
+  const item = Array.from(document.querySelectorAll("[data-organization-drag-id]")).find((el) => el.getAttribute("data-organization-drag-id") === id);
+  if (!item)
+    return null;
+  if (item.getAttribute("data-organization-drag-kind") === "folder" || item.getAttribute("data-organization-drag-kind") === "divider") {
+    return item.querySelector(".canvas-organization-row");
+  }
+  return item;
+}
+function createOrganizationDragOverlay(id) {
+  const source = organizationDragSurface(id);
+  const item = Array.from(document.querySelectorAll("[data-organization-drag-id]")).find((el) => el.getAttribute("data-organization-drag-id") === id);
+  if (!source || !item)
+    return null;
+  const overlay = source.cloneNode(true);
+  overlay.classList.remove("canvas-organization-dragging");
+  overlay.classList.add("canvas-configure-tabs-overlay-clone");
+  const rect = source.getBoundingClientRect();
+  overlay.style.width = `${rect.width}px`;
+  overlay.style.height = `${rect.height}px`;
+  overlay.style.left = "0px";
+  overlay.style.top = "0px";
+  overlay.style.transform = `translate3d(${rect.left}px, ${rect.top}px, 0)`;
+  for (const el of [overlay, ...Array.from(overlay.querySelectorAll("*"))]) {
+    el.removeAttribute("data-organization-ref");
+    el.removeAttribute("data-organization-drag-id");
+    el.removeAttribute("data-organization-parent");
+    el.removeAttribute("data-organization-index");
+    el.removeAttribute("data-organization-id");
+    el.removeAttribute("data-tab-id");
+  }
+  for (const control of overlay.querySelectorAll("button,input,textarea,select"))
+    control.style.pointerEvents = "none";
+  document.body.appendChild(overlay);
+  return overlay;
+}
+function resolveOrganizationSettleDestination(id) {
+  const item = Array.from(document.querySelectorAll("[data-organization-drag-id]")).find((el) => el.getAttribute("data-organization-drag-id") === id);
+  if (!item)
+    return null;
+  const rect = item.getBoundingClientRect();
+  return { left: rect.left, top: rect.top };
+}
+function organizationLocation(organization, id) {
+  for (const side of ["primary", "secondary"]) {
+    const root = organization[side];
+    const rootIndex = root.findIndex((item) => itemId(item) === id);
+    if (rootIndex >= 0)
+      return { side, index: rootIndex, item: root[rootIndex] };
+    for (const folder of root) {
+      if (folder.type !== "folder")
+        continue;
+      const childIndex = folder.children.findIndex((ref) => referenceId(ref) === id);
+      if (childIndex >= 0)
+        return { side, parent: folder.id, index: childIndex, item: { type: "tab", ...folder.children[childIndex] } };
+    }
+  }
+  return null;
+}
+function configureDraftWithOrganization(organization) {
+  if (!_draftRef)
+    return null;
+  const host = getHost();
+  const ids = (side) => references(organization[side]).flatMap((ref) => ref.key && host?.resolve(ref.key) && host.findKey(host.resolve(ref.key)) ? [host.resolve(ref.key)] : []);
+  const primaryIds = ids("primary"), secondaryIds = ids("secondary");
+  const allIds = [...primaryIds, ...secondaryIds];
+  return {
+    ..._draftRef,
+    organization,
+    primaryIds,
+    secondaryIds,
+    builtinOrder: allIds.filter((id) => _catalogRef.find((tab) => tab.id === id)?.kind === "builtin"),
+    extensionOrder: allIds.filter((id) => _catalogRef.find((tab) => tab.id === id)?.kind !== "builtin")
+  };
+}
+function installOrganizationPreview(organization) {
+  const next = configureDraftWithOrganization(organization);
+  if (!next)
+    return;
+  _draftRef = next;
+  renderModal(next, _catalogRef, null, false);
+}
+function runOrganizationDragHitTest(x, y) {
+  const id = _organizationDragId;
+  const organization = _draftRef?.organization;
+  if (!id || !_dragActive || !organization || _settling)
+    return;
+  const hitX = x;
+  const hitY = y;
+  const pointed = document.elementFromPoint(hitX, hitY);
+  const list = pointed?.closest(".canvas-configure-tabs-list[data-side]");
+  const side = list?.getAttribute("data-side");
+  if (!list || side !== "primary" && side !== "secondary")
+    return;
+  const source = organizationLocation(organization, id);
+  if (!source)
+    return;
+  const hit = pointed?.closest("[data-organization-ref]");
+  const hitId = hit?.getAttribute("data-organization-ref");
+  const folderContainer = !hit ? pointed?.closest('.canvas-organization-container[data-organization-id][data-organization-drag-kind="folder"]') : null;
+  const parent = hit?.getAttribute("data-organization-parent") || folderContainer?.getAttribute("data-organization-id") || undefined;
+  let destination;
+  let dwellFolder = null;
+  if (hitId === id) {
+    destination = { side: source.side, index: source.index, ...source.parent ? { folder: source.parent } : {} };
+  } else {
+    const targetItem = hitId ? organization[side].find((item) => itemId(item) === hitId) : undefined;
+    const hitRect = hit?.getBoundingClientRect();
+    const fraction = hitRect?.height ? (hitY - hitRect.top) / hitRect.height : 0.5;
+    if (!parent && targetItem?.type === "folder" && source.item.type === "tab" && fraction >= 0.3 && fraction <= 0.7) {
+      const children = targetItem.children.filter((ref) => referenceId(ref) !== id);
+      destination = { side, index: children.length, folder: targetItem.id };
+      dwellFolder = targetItem.id;
+    } else {
+      let siblings;
+      if (parent) {
+        const folder = organization[side].find((item) => item.type === "folder" && item.id === parent);
+        siblings = folder?.type === "folder" ? folder.children.map((ref) => ({ type: "tab", ...ref })) : [];
+      } else
+        siblings = [...organization[side]];
+      const filtered = siblings.filter((item) => itemId(item) !== id);
+      const dragNodes = Array.from(list.querySelectorAll("[data-organization-drag-id]"));
+      const rowRects = filtered.flatMap((item) => {
+        const node = dragNodes.find((el) => el.getAttribute("data-organization-drag-id") === itemId(item));
+        if (!node)
+          return [];
+        const rect = node.getBoundingClientRect();
+        return [{ top: rect.top, height: rect.height }];
+      });
+      const index = insertionIndexFromMidpoints(rowRects, hitY);
+      destination = { side, index, ...parent ? { folder: parent } : {} };
+    }
+  }
+  if (_organizationFolderDwell !== null && _organizationFolderDwellId !== dwellFolder) {
+    clearTimeout(_organizationFolderDwell);
+    _organizationFolderDwell = null;
+    _organizationFolderDwellId = null;
+  }
+  if (dwellFolder && _organizationFolderDwell === null) {
+    const folderId = dwellFolder;
+    _organizationFolderDwellId = folderId;
+    const folderNode = Array.from(list.querySelectorAll("[data-organization-id]")).find((el) => el.getAttribute("data-organization-id") === folderId);
+    const disclosure = folderNode?.querySelector('.canvas-organization-disclosure[aria-expanded="false"]');
+    if (disclosure)
+      _organizationFolderDwell = setTimeout(() => {
+        _organizationFolderDwell = null;
+        _organizationFolderDwellId = null;
+        if (_organizationDragId !== id || !_dragActive)
+          return;
+        disclosure.click();
+        requestAnimationFrame(() => runOrganizationDragHitTest(_lastPointerX, _lastPointerY));
+      }, 650);
+  }
+  const key = `${destination.side}|${destination.folder ?? ""}|${destination.index}`;
+  if (_organizationDropTargetKey === key)
+    return;
+  _organizationDropTargetKey = key;
+  const nextOrganization = relocateOrganizationPreview(organization, id, destination);
+  if (!nextOrganization)
+    return;
+  const prevRects = snapshotOrganizationFLIPRects();
+  installOrganizationPreview(nextOrganization);
+  applyOrganizationFLIP(prevRects, id);
+  const active = Array.from(document.querySelectorAll("[data-organization-drag-id]")).find((el) => el.getAttribute("data-organization-drag-id") === id);
+  active?.classList.add("canvas-organization-dragging");
+}
+function relocateOrganizationPreview(organization, id, destination) {
+  const source = organizationLocation(organization, id);
+  if (!source)
+    return null;
+  if (source.side === destination.side && source.parent === destination.folder && source.index === destination.index)
+    return null;
+  const next = relocateOrganizationItem(organization, id, destination.side, destination.index, destination.folder);
+  return next === organization ? null : next;
 }
 function createDragOverlay2(sourceRow) {
   const overlay = sourceRow.cloneNode(true);
@@ -13023,8 +15243,9 @@ function createDragOverlay2(sourceRow) {
   const rect = sourceRow.getBoundingClientRect();
   overlay.style.width = rect.width + "px";
   overlay.style.height = rect.height + "px";
-  overlay.style.left = rect.left + "px";
-  overlay.style.top = rect.top + "px";
+  overlay.style.left = "0px";
+  overlay.style.top = "0px";
+  overlay.style.transform = `translate3d(${rect.left}px, ${rect.top}px, 0)`;
   const toggle = overlay.querySelector(".canvas-configure-tabs-toggle");
   if (toggle)
     toggle.style.pointerEvents = "none";
@@ -13153,17 +15374,18 @@ function ConfigureTabsModalInner(props) {
     onToggleHide,
     onToggleSecondDrawer,
     onCancel,
+    onClose,
     onDone
   } = props;
   const leftIsSecondaryVal = leftColumnIsSecondary(draft.drawerSide);
   const mobileTaskbarSingle = (getSettings().osMode || getSettings().taskbarMode && getSettings().moveControlsToOuterEdge) && _isMobileViewportForConfigure();
   const committingRef = A2(committing);
   committingRef.current = committing;
-  const cancelRef = A2(onCancel);
-  cancelRef.current = onCancel;
+  const cancelRef = A2(onClose);
+  cancelRef.current = onClose;
   y2(() => {
     const handler = (e) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !e.defaultPrevented) {
         if (_dragActive || _dragTabId) {
           cancelDrag({ revertDraft: !_settling });
           return;
@@ -13210,16 +15432,14 @@ function ConfigureTabsModalInner(props) {
           _dragOverlay = createDragOverlay2(sourceRow);
         }
       }
-      if (_dragOverlay) {
-        _dragOverlay.style.left = `${ev.clientX - _dragOffsetX}px`;
-        _dragOverlay.style.top = `${ev.clientY - _dragOffsetY}px`;
-      }
-      _lastPointerX = ev.clientX;
-      _lastPointerY = ev.clientY;
-      updateAutoScroll(ev.clientX, ev.clientY);
-      runHitTestAndReorder(ev.clientX, ev.clientY);
+      positionConfigureDragOverlay(ev.clientX, ev.clientY);
+      scheduleConfigureDragFrame();
     };
-    const onUp = async (_ev) => {
+    const onUp = async (upEvent) => {
+      if (_dragActive) {
+        positionConfigureDragOverlay(upEvent.clientX, upEvent.clientY);
+        runHitTestAndReorder(upEvent.clientX, upEvent.clientY);
+      }
       detachDragListeners();
       stopAutoScroll();
       _dragDraftSnapshot = null;
@@ -13237,7 +15457,92 @@ function ConfigureTabsModalInner(props) {
     };
     _dragMoveHandler = onMove;
     _dragUpHandler = onUp;
-    document.addEventListener("pointermove", onMove, { passive: true });
+    document.addEventListener("pointermove", onMove, { passive: false });
+    document.addEventListener("pointerup", onUp);
+    document.addEventListener("pointercancel", onUp);
+  }, []);
+  const handleOrganizationPointerDown = q2((e, id, side) => {
+    if (e.button !== 0 || _settling || _dragTabId)
+      return;
+    e.preventDefault();
+    _dragTabId = id;
+    _organizationDragId = id;
+    _dragFromSide = side;
+    _dragActive = false;
+    _dragStartX = e.clientX;
+    _dragStartY = e.clientY;
+    _lastDropTarget = null;
+    _organizationDropTargetKey = null;
+    _dragDraftSnapshot = _draftRef ? cloneConfigureDraft(_draftRef) : null;
+    const onMove = (ev) => {
+      if (_settling)
+        return;
+      const distance = Math.hypot(ev.clientX - _dragStartX, ev.clientY - _dragStartY);
+      if (!_dragActive) {
+        if (distance < 4)
+          return;
+        _dragActive = true;
+        document.body.style.userSelect = "none";
+        document.body.style.cursor = "grabbing";
+        const source = Array.from(document.querySelectorAll("[data-organization-drag-id]")).find((el) => el.getAttribute("data-organization-drag-id") === id);
+        const surface = organizationDragSurface(id);
+        if (!source || !surface)
+          return;
+        const rect = surface.getBoundingClientRect();
+        _dragOffsetX = ev.clientX - rect.left;
+        _dragOffsetY = ev.clientY - rect.top;
+        source.classList.add("canvas-organization-dragging");
+        _dragOverlay = createOrganizationDragOverlay(id);
+      }
+      positionConfigureDragOverlay(ev.clientX, ev.clientY);
+      scheduleConfigureDragFrame();
+    };
+    const onUp = async (upEvent) => {
+      if (_dragActive) {
+        positionConfigureDragOverlay(upEvent.clientX, upEvent.clientY);
+        runOrganizationDragHitTest(upEvent.clientX, upEvent.clientY);
+      }
+      detachDragListeners();
+      stopAutoScroll();
+      if (!_dragActive) {
+        clearDragState2();
+        return;
+      }
+      if (_organizationFolderDwell !== null) {
+        clearTimeout(_organizationFolderDwell);
+        _organizationFolderDwell = null;
+      }
+      _organizationFolderDwellId = null;
+      _dragDraftSnapshot = null;
+      try {
+        const dragId = _organizationDragId;
+        if (_dragOverlay && dragId) {
+          const location2 = _draftRef?.organization ? organizationLocation(_draftRef.organization, dragId) : null;
+          if (location2?.parent) {
+            const folder = Array.from(document.querySelectorAll("[data-organization-id]")).find((el) => el.getAttribute("data-organization-id") === location2.parent);
+            const disclosure = folder?.querySelector('.canvas-organization-disclosure[aria-expanded="false"]');
+            if (disclosure) {
+              const previousRects = snapshotOrganizationFLIPRects();
+              disclosure.click();
+              await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+              if (_organizationDragId !== dragId)
+                return;
+              applyOrganizationFLIP(previousRects, dragId);
+              Array.from(document.querySelectorAll("[data-organization-drag-id]")).find((el) => el.getAttribute("data-organization-drag-id") === dragId)?.classList.add("canvas-organization-dragging");
+            }
+          }
+          const destination = resolveOrganizationSettleDestination(dragId);
+          if (destination)
+            await animateOverlaySettle2(destination.left, destination.top);
+        }
+      } finally {
+        clearDragState2();
+        autoCommit();
+      }
+    };
+    _dragMoveHandler = onMove;
+    _dragUpHandler = onUp;
+    document.addEventListener("pointermove", onMove, { passive: false });
     document.addEventListener("pointerup", onUp);
     document.addEventListener("pointercancel", onUp);
   }, []);
@@ -13376,12 +15681,18 @@ function ConfigureTabsModalInner(props) {
   };
   const primaryDesc = leftIsSecondaryVal ? "Tabs shown in the right sidebar drawer." : "Tabs shown in the left sidebar drawer.";
   const secondaryDesc = leftIsSecondaryVal ? "Tabs shown in the left sidebar drawer." : "Tabs shown in the right sidebar drawer.";
-  const renderColumnHeader = (title, desc) => /* @__PURE__ */ u3("div", {
+  const renderColumnHeader = (title, desc, actions) => /* @__PURE__ */ u3("div", {
     class: "canvas-configure-tabs-section-header",
     children: [
-      /* @__PURE__ */ u3("h3", {
-        class: "canvas-configure-tabs-section-title",
-        children: title
+      /* @__PURE__ */ u3("div", {
+        class: "canvas-configure-tabs-section-heading",
+        children: [
+          /* @__PURE__ */ u3("h3", {
+            class: "canvas-configure-tabs-section-title",
+            children: title
+          }),
+          actions
+        ]
       }),
       /* @__PURE__ */ u3("p", {
         class: "canvas-configure-tabs-section-desc",
@@ -13389,27 +15700,44 @@ function ConfigureTabsModalInner(props) {
       })
     ]
   });
-  const renderColumn = (tabs, side, sectionHeader) => /* @__PURE__ */ u3("div", {
+  const renderColumn = (tabs, side, title, desc) => /* @__PURE__ */ u3("div", {
     class: "canvas-configure-tabs-column",
-    children: [
-      sectionHeader,
-      /* @__PURE__ */ u3("div", {
-        class: "canvas-configure-tabs-list",
-        "data-side": side,
-        children: tabs.length === 0 ? /* @__PURE__ */ u3("div", {
-          class: "canvas-configure-tabs-empty",
-          children: "No tabs assigned"
-        }) : tabs.map((tab, i) => renderTabRow(tab, i, side))
-      })
-    ]
+    children: draft.organization ? /* @__PURE__ */ u3(ConfigureOrganization, {
+      organization: draft.organization,
+      side,
+      tabs: catalog,
+      renderTab: renderTabRow,
+      renderHeader: (actions) => renderColumnHeader(title, desc, actions),
+      onConfigureDragStart: handleOrganizationPointerDown,
+      onChange: (organization) => {
+        const next = configureDraftWithOrganization(organization);
+        if (!next)
+          return;
+        _draftRef = next;
+        renderModal(next, _catalogRef, null, false);
+        autoCommit();
+      }
+    }) : /* @__PURE__ */ u3(S, {
+      children: [
+        renderColumnHeader(title, desc),
+        /* @__PURE__ */ u3("div", {
+          class: "canvas-configure-tabs-list",
+          "data-side": side,
+          children: tabs.length === 0 ? /* @__PURE__ */ u3("div", {
+            class: "canvas-configure-tabs-empty",
+            children: "No tabs assigned"
+          }) : tabs.map((tab, i) => renderTabRow(tab, i, side))
+        })
+      ]
+    })
   });
-  const leftColumn = renderColumn(leftIsSecondaryVal ? secondaryTabs : primaryTabs, leftIsSecondaryVal ? "secondary" : "primary", renderColumnHeader(leftIsSecondaryVal ? "Second Drawer Tabs" : "Main Drawer Tabs", leftIsSecondaryVal ? secondaryDesc : primaryDesc));
-  const rightColumn = renderColumn(leftIsSecondaryVal ? primaryTabs : secondaryTabs, leftIsSecondaryVal ? "primary" : "secondary", renderColumnHeader(leftIsSecondaryVal ? "Main Drawer Tabs" : "Second Drawer Tabs", leftIsSecondaryVal ? primaryDesc : secondaryDesc));
+  const leftColumn = renderColumn(leftIsSecondaryVal ? secondaryTabs : primaryTabs, leftIsSecondaryVal ? "secondary" : "primary", leftIsSecondaryVal ? "Second Drawer Tabs" : "Main Drawer Tabs", leftIsSecondaryVal ? secondaryDesc : primaryDesc);
+  const rightColumn = renderColumn(leftIsSecondaryVal ? primaryTabs : secondaryTabs, leftIsSecondaryVal ? "primary" : "secondary", leftIsSecondaryVal ? "Main Drawer Tabs" : "Second Drawer Tabs", leftIsSecondaryVal ? primaryDesc : secondaryDesc);
   return /* @__PURE__ */ u3("div", {
     class: "canvas-configure-tabs-overlay",
     onClick: (e) => {
       if (e.target === e.currentTarget)
-        onCancel();
+        onClose();
     },
     children: /* @__PURE__ */ u3("div", {
       class: "canvas-configure-tabs-dialog",
@@ -13430,7 +15758,7 @@ function ConfigureTabsModalInner(props) {
                     class: "canvas-configure-tabs-close",
                     type: "button",
                     title: "Close",
-                    onClick: () => onCancel(),
+                    onClick: () => onClose(),
                     onPointerDown: (e) => e.stopPropagation(),
                     children: /* @__PURE__ */ u3("svg", {
                       viewBox: "0 0 24 24",
@@ -13472,7 +15800,7 @@ function ConfigureTabsModalInner(props) {
           ]
         }) : /* @__PURE__ */ u3("div", {
           class: "canvas-configure-tabs-body canvas-configure-tabs-body--single",
-          children: renderColumn(primaryTabs, "primary", renderColumnHeader("Drawer Tabs", "Tabs in the sidebar drawer."))
+          children: renderColumn(primaryTabs, "primary", "Drawer Tabs", "Tabs in the sidebar drawer.")
         }),
         commitError && /* @__PURE__ */ u3("div", {
           class: "canvas-configure-tabs-error",
@@ -13553,7 +15881,7 @@ function buildLiveDraftAndBase() {
       const out = [];
       for (const key of keys) {
         const id = resolveId(key);
-        if (id)
+        if (id && (!model.organization || host.findKey(id)))
           out.push(id);
       }
       return out;
@@ -13568,7 +15896,7 @@ function buildLiveDraftAndBase() {
       drawerSide,
       assignments: currentAssignments
     });
-    const draft = alignDraftToLiveVisibleOrder(draftFromModel, readLivePrimaryTabIds(), readLiveSecondaryTabIds());
+    const draft = model.organization ? { ...draftFromModel, primaryIds: modelPrimaryIds, secondaryIds: modelSecondaryIds, organization: model.organization } : alignDraftToLiveVisibleOrder(draftFromModel, readLivePrimaryTabIds(), readLiveSecondaryTabIds());
     const base = baseSnapshotFromDraft(draft);
     dlog("[configure-modal] draft from model", {
       side: draft.drawerSide,
@@ -13600,11 +15928,13 @@ function buildLiveDraftAndBase() {
   });
   return { draft, base, catalog };
 }
-async function openConfigureTabsModal() {
+async function openConfigureTabsModal(focusItemId) {
   if (typeof document === "undefined")
     return;
   if (_openInProgress)
     return;
+  if (focusItemId)
+    setTimeout(() => document.dispatchEvent(new CustomEvent("canvas:configure-organization-focus", { detail: focusItemId })), 50);
   _openInProgress = true;
   try {
     if (getSettings().unhideVanillaTabs) {
@@ -13623,6 +15953,7 @@ async function openConfigureTabsModal() {
     document.body.style.overflow = "hidden";
     const { draft, base, catalog } = buildLiveDraftAndBase();
     _draftRef = draft;
+    _openDraftRef = draft;
     _baseSnapshotRef = base;
     _baseEpoch++;
     dlog("[configure-modal] open (draft built from live)");
@@ -13639,6 +15970,7 @@ function refreshConfigureDraftFromLive() {
     return;
   const { draft, base, catalog } = buildLiveDraftAndBase();
   _draftRef = draft;
+  _openDraftRef = draft;
   _baseSnapshotRef = base;
   _baseEpoch++;
   dlog("[configure-modal] refresh from live (draft rebuilt)");
@@ -13707,7 +16039,34 @@ function renderModal(draft, catalog, commitError, committing) {
         dwarn("[configure-modal] second-drawer-mode import failed:", err);
       });
     },
-    onCancel: () => {
+    onClose: () => {
+      closeConfigureTabsModal();
+    },
+    onCancel: async () => {
+      const openDraft = _openDraftRef;
+      if (!_draftRef || !_baseSnapshotRef || !openDraft) {
+        closeConfigureTabsModal();
+        return;
+      }
+      renderModal(_draftRef, catalog, null, true);
+      try {
+        await flushConfigureCommits();
+      } catch (err) {
+        dwarn("[configure-modal] Cancel flush failed:", err);
+      }
+      if (!_baseSnapshotRef || _openDraftRef !== openDraft) {
+        closeConfigureTabsModal();
+        return;
+      }
+      if (isDraftDirty(openDraft, _baseSnapshotRef)) {
+        _draftRef = openDraft;
+        const result = await commitDraftToOwnedModel(openDraft);
+        if (!result.ok) {
+          if (!result.superseded && _draftRef)
+            renderModal(_draftRef, catalog, result.error, false);
+          return;
+        }
+      }
       closeConfigureTabsModal();
     },
     onDone: async () => {
@@ -13742,12 +16101,14 @@ function unmountModal() {
   _modalContainer.remove();
   _modalContainer = null;
   _draftRef = null;
+  _openDraftRef = null;
   _baseSnapshotRef = null;
   clearDragState2();
   document.body.style.overflow = "";
 }
-var _modalContainer = null, _openInProgress = false, _draftRef = null, _baseSnapshotRef = null, _baseEpoch = 0, _dragTabId = null, _dragFromSide = null, _dragActive = false, _dragOverlay = null, _dragOffsetX = 0, _dragOffsetY = 0, _dragStartX = 0, _dragStartY = 0, _lastDropTarget = null, _flipRects = null, _dragMoveHandler = null, _dragUpHandler = null, _settleTimer2 = null, _settling = false, _commitPromise = null, _dragDraftSnapshot = null, _lastPointerX = 0, _lastPointerY = 0, _autoScrollContainer = null, _autoScrollDir = 0, _autoScrollRaf = null, SETTLE_DURATION_MS2 = 140, SETTLE_MIN_DISTANCE_PX2 = 2, AUTOSCROLL_EDGE_PX = 56, AUTOSCROLL_SPEED_PX = 14, MODAL_STYLE_ID = "canvas-configure-tabs-styles", _catalogRef;
+var _modalContainer = null, _openInProgress = false, _draftRef = null, _baseSnapshotRef = null, _openDraftRef = null, _baseEpoch = 0, _dragTabId = null, _dragFromSide = null, _organizationDragId = null, _organizationDropTargetKey = null, _organizationFolderDwell = null, _organizationFolderDwellId = null, _organizationFlipGeneration = 0, _organizationFlipTokens, _tabFlipGeneration = 0, _dragActive = false, _dragOverlay = null, _dragOffsetX = 0, _dragOffsetY = 0, _dragStartX = 0, _dragStartY = 0, _lastDropTarget = null, _flipRects = null, _dragMoveHandler = null, _dragUpHandler = null, _dragRafId = null, _settleTimer2 = null, _settleCompletion = null, _settling = false, _commitPromise = null, _dragDraftSnapshot = null, _lastPointerX = 0, _lastPointerY = 0, _autoScrollContainer = null, _autoScrollDir = 0, _autoScrollRaf = null, SETTLE_DURATION_MS2 = 140, SETTLE_MIN_DISTANCE_PX2 = 2, AUTOSCROLL_EDGE_PX = 56, AUTOSCROLL_SPEED_PX = 14, MODAL_STYLE_ID = "canvas-configure-tabs-styles", _catalogRef;
 var init_configure_modal = __esm(() => {
+  init_configure_organization();
   init_preact_module();
   init_hooks_module();
   init_configure_model();
@@ -13764,11 +16125,64 @@ var init_configure_modal = __esm(() => {
   init_state();
   init_log();
   init_jsxRuntime_module();
+  _organizationFlipTokens = new WeakMap;
   _catalogRef = [];
+});
+
+// src/tabs/organization-actions.ts
+function commitOrganization(change) {
+  const generation = currentLifecycleGeneration();
+  const task = queue.then(async () => {
+    if (!isLifecycleCurrent(generation))
+      return;
+    const modal = await Promise.resolve().then(() => (init_configure_modal(), {}));
+    await flushConfigureCommits();
+    if (!isLifecycleCurrent(generation))
+      return;
+    const host = getHost(), model = getModel();
+    if (!host || !model)
+      return;
+    const organization = change(organizationFor(model));
+    const ids = (side) => references(organization[side]).flatMap((ref) => {
+      const id = ref.key ? host.resolve(ref.key) : null;
+      return id && host.findKey(id) ? [id] : [];
+    });
+    const primaryIds = ids("primary"), secondaryIds = ids("secondary");
+    const draft = createDraft({ catalog: getFullCatalog(), tabOrder: [...primaryIds, ...secondaryIds], drawerSide: model.side, hiddenTabIds: model.hidden.flatMap((key) => host.resolve(key) ? [host.resolve(key)] : []), assignments: new Map(secondaryIds.map((id) => [id, "secondary"])) });
+    const result = await commitDraftToOwnedModel({ ...draft, primaryIds, secondaryIds, organization }, model.active);
+    if (!isLifecycleCurrent(generation))
+      return;
+    if (!result.ok) {
+      if (result.superseded)
+        return;
+      throw new Error(result.error);
+    }
+    refreshConfigureDraftFromLive();
+  });
+  queue = task.catch(() => {});
+  return task;
+}
+function showOrganizationError(error) {
+  const notice = document.createElement("div");
+  notice.className = "canvas-organization-error";
+  notice.setAttribute("role", "alert");
+  notice.textContent = error instanceof Error ? error.message : String(error);
+  document.body.appendChild(notice);
+  setTimeout(() => notice.remove(), 6000);
+}
+var queue;
+var init_organization_actions = __esm(() => {
+  init_dispatch();
+  init_configure_model();
+  init_configure_catalog();
+  init_owned_commit();
+  queue = Promise.resolve();
 });
 
 // src/tabs/tab-context-menu.ts
 function hideAssignmentMenu() {
+  _organizationDismiss?.();
+  _organizationDismiss = null;
   if (_contextMenu) {
     _contextMenu.remove();
     _contextMenu = null;
@@ -13851,10 +16265,13 @@ function showAssignmentMenu(x, y, tabId, tabTitle, originatingTarget) {
   requestAnimationFrame(() => {
     const rect = _contextMenu.getBoundingClientRect();
     if (rect.right > window.innerWidth) {
-      _contextMenu.style.left = `${window.innerWidth - rect.width - 8}px`;
+      _contextMenu.style.left = `${Math.max(8, window.innerWidth - rect.width - 8)}px`;
     }
+    const minTop = safeTopPx() + 8;
     if (rect.bottom > window.innerHeight) {
-      _contextMenu.style.top = `${window.innerHeight - rect.height - 8}px`;
+      _contextMenu.style.top = `${Math.max(minTop, window.innerHeight - rect.height - 8)}px`;
+    } else if (rect.top < minTop) {
+      _contextMenu.style.top = `${minTop}px`;
     }
   });
 }
@@ -13866,6 +16283,8 @@ function createAssignmentContextMenu() {
     position: fixed;
     z-index: 11000;
     min-width: 180px;
+    max-height: calc(100vh - 16px);
+    overflow-y: auto;
     padding: 4px;
     background: var(--lumiverse-bg-deep);
     border: 1px solid var(--lumiverse-border);
@@ -13873,6 +16292,9 @@ function createAssignmentContextMenu() {
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5), 0 0 0 1px rgba(255, 255, 255, 0.04);
     animation: contextMenuIn 120ms ease-out forwards;
     transform-origin: top left;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
     display: none;
   `;
   return menu;
@@ -13934,7 +16356,54 @@ function createAssignmentContextMenuItem(label, onClick, opts) {
   });
   return item;
 }
-var _showAssignmentMenuOverride = null, _contextMenu = null, _lastContextMenuTarget = null;
+function showOrganizationMenu(x, y, clickedSide, id, originatingTarget) {
+  const live = getModel()?.organization;
+  const side = live?.primary.some((item) => itemId(item) === id) ? "primary" : live?.secondary.some((item) => itemId(item) === id) ? "secondary" : clickedSide;
+  hideAssignmentMenu();
+  _contextMenu = createAssignmentContextMenu();
+  document.body.appendChild(_contextMenu);
+  _contextMenu.appendChild(createAssignmentContextMenuItem("Configure tabs", () => {
+    Promise.resolve().then(() => (init_configure_modal(), {})).then((m) => openConfigureTabsModal(id.replace(/^(folder|divider):/, "")));
+  }));
+  if (getSettings().secondSidebarEnabled || side === "secondary")
+    _contextMenu.appendChild(createAssignmentContextMenuItem(side === "primary" ? "Move to second drawer" : "Move to main drawer", () => {
+      const model = getModel();
+      if (!model)
+        return;
+      Promise.resolve().then(() => (init_organization_actions(), {})).then((m) => commitOrganization((org) => relocateOrganizationItem(org, id, side === "primary" ? "secondary" : "primary"))).catch((error) => {
+        Promise.resolve().then(() => (init_organization_actions(), {})).then((m) => showOrganizationError(error));
+      });
+    }));
+  _contextMenu.style.left = `${Math.max(8, x)}px`;
+  _contextMenu.style.top = `${Math.max(safeTopPx() + 8, y)}px`;
+  _contextMenu.style.display = "block";
+  _lastContextMenuTarget = originatingTarget ?? null;
+  const outside = (event) => {
+    if (_contextMenu?.contains(event.target))
+      return;
+    hideAssignmentMenu();
+  };
+  const escape = (event) => {
+    if (event.key === "Escape")
+      hideAssignmentMenu();
+  };
+  document.addEventListener("pointerdown", outside, true);
+  document.addEventListener("keydown", escape, true);
+  _organizationDismiss = () => {
+    document.removeEventListener("pointerdown", outside, true);
+    document.removeEventListener("keydown", escape, true);
+  };
+  requestAnimationFrame(() => {
+    if (!_contextMenu)
+      return;
+    const rect = _contextMenu.getBoundingClientRect();
+    if (rect.right > window.innerWidth)
+      _contextMenu.style.left = `${Math.max(8, window.innerWidth - rect.width - 8)}px`;
+    if (rect.bottom > window.innerHeight)
+      _contextMenu.style.top = `${Math.max(safeTopPx() + 8, window.innerHeight - rect.height - 8)}px`;
+  });
+}
+var _showAssignmentMenuOverride = null, _contextMenu = null, _organizationDismiss = null, _lastContextMenuTarget = null;
 var init_tab_context_menu = __esm(() => {
   init_assignment();
   init_dispatch();
@@ -13942,6 +16411,1054 @@ var init_tab_context_menu = __esm(() => {
   init_log();
   init_drawer_sync();
   init_host_settings();
+});
+
+// src/tabs/organization-drag.ts
+function isOrganizationDragActive() {
+  return activeDrag?.started === true;
+}
+function mainSurface() {
+  const list = getMainMirrorTabList();
+  return list?.querySelector(".sidebar-ux-tab-list-main") ?? list;
+}
+function getSurfaces() {
+  const surfaces = [];
+  const primary = mainSurface();
+  if (primary)
+    surfaces.push({ side: "primary", container: primary, parent: primary, axis: containerAxis(primary) });
+  const secondary = getSecondaryTabList();
+  if (secondary)
+    surfaces.push({ side: "secondary", container: secondary, parent: secondary, axis: containerAxis(secondary) });
+  return surfaces;
+}
+function visibleNodes(parent) {
+  return Array.from(parent.children).filter((node) => {
+    if (!(node instanceof HTMLElement))
+      return false;
+    if (!node.hasAttribute("data-canvas-organization") || node.hasAttribute("data-canvas-folder-member"))
+      return false;
+    return node.style.display !== "none";
+  });
+}
+function findItemLocation(id, organization) {
+  for (const side of ["primary", "secondary"]) {
+    for (const item of organization[side]) {
+      if (itemId(item) === id)
+        return { side, item };
+      if (item.type === "folder") {
+        const child = item.children.find((ref) => referenceId(ref) === id);
+        if (child)
+          return { side, item: { type: "tab", ...child } };
+      }
+    }
+  }
+  return null;
+}
+function resolveSource(target) {
+  if (!(target instanceof Element))
+    return null;
+  const candidate = target.closest("[data-canvas-organization],button[data-tab-id]");
+  if (!candidate || candidate.hasAttribute("data-canvas-folder-member"))
+    return null;
+  return candidate;
+}
+function sourceId(source) {
+  const tagged = source.getAttribute("data-canvas-organization");
+  if (tagged)
+    return tagged;
+  const tabId = source.getAttribute("data-tab-id");
+  return tabId ? getHost()?.findKey(tabId) ?? null : null;
+}
+function destinationItems(side, sourceId) {
+  const model = getModel();
+  return model ? organizationFor(model)[side].filter((item) => itemId(item) !== sourceId) : [];
+}
+function surfaceContainsSource(surface, source) {
+  return surface.container.contains(source);
+}
+function overlayOverlaps(geom, rect, axis) {
+  const padY = axis === "x" ? 80 : 8;
+  const padX = axis === "x" ? 8 : 80;
+  return geom.right > rect.left - padX && geom.left < rect.right + padX && geom.bottom > rect.top - padY && geom.top < rect.bottom + padY;
+}
+function chooseSurface(surfaces, geom) {
+  const candidates = surfaces.filter((surface) => overlayOverlaps(geom, surface.container.getBoundingClientRect(), surface.axis));
+  if (!candidates.length)
+    return null;
+  const horizontal = candidates.filter((surface) => surface.axis === "x");
+  if (horizontal.length >= 2) {
+    const sorted = [...horizontal].sort((a, b) => a.container.getBoundingClientRect().left - b.container.getBoundingClientRect().left);
+    const left = sorted[0], right = sorted[sorted.length - 1];
+    return seamChoice(geom.centerX, left.container.getBoundingClientRect(), right.container.getBoundingClientRect()) === "left" ? left : right;
+  }
+  return candidates.reduce((best, next) => {
+    const a = best.container.getBoundingClientRect(), b = next.container.getBoundingClientRect();
+    const da = Math.abs(geom.centerX - (a.left + a.width / 2));
+    const db = Math.abs(geom.centerX - (b.left + b.width / 2));
+    return db < da ? next : best;
+  });
+}
+function calculateTarget(drag) {
+  const model = getModel();
+  if (!model || !drag.overlay)
+    return null;
+  const organization = organizationFor(model);
+  const geom = dragHitGeometry(drag.overlayX, drag.overlayY, drag.width, drag.height);
+  const surface = chooseSurface(getSurfaces(), geom);
+  if (!surface)
+    return null;
+  const center = axisCoordinate(geom, surface.axis);
+  const nodes = visibleNodes(surface.parent).filter((node) => node.getAttribute("data-canvas-organization") !== drag.id);
+  const destination = destinationItems(surface.side, drag.id);
+  const itemById = new Map(destination.map((item) => [itemId(item), item]));
+  let visibleBefore = 0;
+  for (const node of nodes) {
+    const id = node.getAttribute("data-canvas-organization");
+    if (!id)
+      continue;
+    const item = itemById.get(id);
+    const rect = node.getBoundingClientRect();
+    const start = surface.axis === "x" ? rect.left : rect.top;
+    const size = surface.axis === "x" ? rect.width : rect.height;
+    const fraction = size > 0 ? (center - start) / size : 0.5;
+    if (item?.type === "folder" && drag.sourceItem.type === "tab" && fraction >= 0.3 && fraction <= 0.7) {
+      const folder = organization[surface.side].find((candidate) => candidate.type === "folder" && candidate.id === item.id);
+      if (folder?.type === "folder") {
+        return { side: surface.side, index: folder.children.filter((ref) => referenceId(ref) !== drag.id).length, folder: folder.id };
+      }
+    }
+    if (center < axisMidpoint(rect, surface.axis)) {
+      const index = destination.findIndex((candidate) => itemId(candidate) === id);
+      return { side: surface.side, index: index >= 0 ? index : visibleBefore };
+    }
+    visibleBefore++;
+  }
+  const lastNode = nodes[nodes.length - 1];
+  const lastVisible = lastNode?.getAttribute("data-canvas-organization");
+  const lastIndex = lastVisible ? destination.findIndex((item) => itemId(item) === lastVisible) : -1;
+  return { side: surface.side, index: lastIndex >= 0 ? lastIndex + 1 : 0 };
+}
+function snapshotRects(parents) {
+  const rects = new Map;
+  for (const parent of parents)
+    for (const node of visibleNodes(parent)) {
+      const id = node.getAttribute("data-canvas-organization");
+      if (id)
+        rects.set(id, node.getBoundingClientRect());
+    }
+  return rects;
+}
+function applyFLIP3(previous, excludedId, parents) {
+  const animated = [];
+  const seen = new Set;
+  for (const parent of parents)
+    for (const node of visibleNodes(parent)) {
+      if (seen.has(node))
+        continue;
+      seen.add(node);
+      const id = node.getAttribute("data-canvas-organization");
+      const before = id ? previous.get(id) : null;
+      if (!id || id === excludedId || !before)
+        continue;
+      const { dx, dy } = flipDelta(before, node.getBoundingClientRect());
+      if (Math.abs(dx) <= 0.5 && Math.abs(dy) <= 0.5)
+        continue;
+      node.style.setProperty("transition", "none", "important");
+      node.style.setProperty("transform", `translate(${dx}px, ${dy}px)`, "important");
+      animated.push(node);
+    }
+  if (!animated.length)
+    return;
+  document.body.offsetHeight;
+  const token = ++flipToken;
+  requestAnimationFrame(() => {
+    for (const node of animated) {
+      flipTokens.set(node, token);
+      node.style.setProperty("transition", "transform 200ms cubic-bezier(0.25, 1, 0.5, 1)", "important");
+      node.style.removeProperty("transform");
+      setTimeout(() => {
+        if (flipTokens.get(node) !== token)
+          return;
+        node.style.removeProperty("transition");
+        node.style.removeProperty("transform");
+        flipTokens.delete(node);
+      }, 220);
+    }
+  });
+}
+function parkSource(drag, target) {
+  if (target.folder)
+    return;
+  const surface = getSurfaces().find((candidate) => candidate.side === target.side);
+  if (!surface)
+    return;
+  const nextItem = destinationItems(target.side, drag.id)[target.index];
+  const nextNode = nextItem ? Array.from(surface.parent.children).find((node) => node instanceof HTMLElement && node !== drag.source && node.getAttribute("data-canvas-organization") === itemId(nextItem)) : null;
+  if (nextNode) {
+    if (drag.source.parentElement !== surface.parent || drag.source.nextElementSibling !== nextNode)
+      surface.parent.insertBefore(drag.source, nextNode);
+    return;
+  }
+  const dock = target.side === "secondary" ? getSecondaryStartDock(surface.parent) : null;
+  if (dock) {
+    if (drag.source.parentElement !== surface.parent || drag.source.nextElementSibling !== dock)
+      surface.parent.insertBefore(drag.source, dock);
+  } else if (drag.source.parentElement !== surface.parent || drag.source.nextElementSibling !== null) {
+    if (target.side === "secondary")
+      appendSecondaryTabNode(surface.parent, drag.source);
+    else
+      surface.parent.appendChild(drag.source);
+  }
+}
+function setDropTarget(drag, target) {
+  const key = `${target.side}|${target.folder ?? ""}|${target.index}`;
+  if (drag.targetKey === key) {
+    drag.target = target;
+    return;
+  }
+  drag.targetKey = key;
+  drag.target = target;
+  if (target.folder) {
+    const sourceSurface = getSurfaces().find((surface) => surface.container.contains(drag.source));
+    if (sourceSurface && drag.source.parentElement !== drag.originalParent) {
+      const previous = snapshotRects([sourceSurface.parent, drag.originalParent]);
+      restoreSource(drag);
+      applyFLIP3(previous, drag.id, [sourceSurface.parent, drag.originalParent]);
+    }
+    return;
+  }
+  const surfaces = getSurfaces();
+  const sourceSurface = surfaces.find((surface) => surface.container.contains(drag.source));
+  const destinationSurface = surfaces.find((surface) => surface.side === target.side);
+  if (!destinationSurface)
+    return;
+  const parents = [sourceSurface?.parent, destinationSurface.parent].filter((value, index, all) => !!value && all.indexOf(value) === index);
+  const previous = snapshotRects(parents);
+  parkSource(drag, target);
+  applyFLIP3(previous, drag.id, parents);
+}
+function moveOverlay(drag, x, y) {
+  drag.overlayX = x - drag.offsetX;
+  drag.overlayY = y - drag.offsetY;
+  if (drag.overlay)
+    drag.overlay.style.transform = `translate3d(${drag.overlayX}px, ${drag.overlayY}px, 0)`;
+}
+function processFrame(drag) {
+  drag.frame = null;
+  if (activeDrag !== drag || !drag.started || !isLifecycleCurrent(drag.generation))
+    return;
+  const target = calculateTarget(drag);
+  if (target)
+    setDropTarget(drag, target);
+}
+function scheduleFrame(drag) {
+  if (drag.frame !== null)
+    return;
+  drag.frame = requestAnimationFrame(() => processFrame(drag));
+}
+function createOverlay(source) {
+  const wrapper = document.createElement("div");
+  wrapper.className = "canvas-tab-list-dnd-overlay-clone";
+  const clone = source.cloneNode(true);
+  clone.classList.remove("canvas-tab-list-dnd-placeholder");
+  if (clone.tagName === "BUTTON")
+    clone.classList.add("canvas-tab-list-dnd-overlay-clone-btn");
+  const rect = source.getBoundingClientRect();
+  wrapper.style.width = `${rect.width}px`;
+  wrapper.style.height = `${rect.height}px`;
+  wrapper.style.left = "0px";
+  wrapper.style.top = "0px";
+  wrapper.style.transform = `translate3d(${rect.left}px, ${rect.top}px, 0)`;
+  wrapper.appendChild(clone);
+  document.body.appendChild(wrapper);
+  return wrapper;
+}
+function removeListeners(drag) {
+  document.removeEventListener("pointermove", drag.move, true);
+  document.removeEventListener("pointerup", drag.up, true);
+  document.removeEventListener("pointercancel", drag.pointerCancel, true);
+  document.removeEventListener("keydown", drag.key, true);
+  document.removeEventListener("contextmenu", drag.contextMenu, true);
+  if (drag.armTimer !== null)
+    clearTimeout(drag.armTimer);
+  if (drag.frame !== null)
+    cancelAnimationFrame(drag.frame);
+  drag.frame = null;
+}
+function restoreSource(drag) {
+  const { source, originalParent, originalNextSibling } = drag;
+  if (source.parentNode === originalParent) {
+    if (originalNextSibling && source.nextSibling !== originalNextSibling)
+      originalParent.insertBefore(source, originalNextSibling);
+    else if (!originalNextSibling && source.nextSibling)
+      originalParent.appendChild(source);
+  } else if (originalNextSibling?.parentNode === originalParent)
+    originalParent.insertBefore(source, originalNextSibling);
+  else
+    originalParent.appendChild(source);
+}
+function cleanupVisuals(drag, restore) {
+  removeListeners(drag);
+  if (restore)
+    restoreSource(drag);
+  drag.overlay?.remove();
+  drag.source.classList.remove("canvas-tab-list-dnd-placeholder");
+  document.body.classList.remove("canvas-tab-list-dnd-dragging");
+  document.body.style.userSelect = "";
+  document.body.style.cursor = "";
+}
+function settleOverlay(drag, target) {
+  if (!drag.overlay)
+    return Promise.resolve();
+  const targetNode = target.folder ? getSurfaces().find((surface) => surface.side === target.side)?.parent.querySelector(`[data-canvas-organization="folder:${CSS.escape(target.folder)}"]`) : drag.source;
+  const rect = targetNode?.getBoundingClientRect();
+  if (!rect)
+    return Promise.resolve();
+  const dx = rect.left - drag.overlayX, dy = rect.top - drag.overlayY;
+  if (Math.hypot(dx, dy) < SETTLE_MIN_DISTANCE_PX3)
+    return Promise.resolve();
+  return new Promise((resolve) => {
+    const overlay = drag.overlay;
+    let done = false;
+    const finish = () => {
+      if (done)
+        return;
+      done = true;
+      overlay.removeEventListener("transitionend", onEnd);
+      clearTimeout(timer);
+      resolve();
+    };
+    const onEnd = (event) => {
+      if (event.target === overlay && (!event.propertyName || event.propertyName === "transform"))
+        finish();
+    };
+    overlay.addEventListener("transitionend", onEnd);
+    overlay.classList.add("canvas-tab-list-dnd-overlay-settling");
+    overlay.offsetWidth;
+    overlay.style.transform = `translate3d(${rect.left}px, ${rect.top}px, 0)`;
+    const timer = setTimeout(finish, SETTLE_DURATION_MS3 + 40);
+  });
+}
+function finishSession(drag, restore) {
+  cleanupVisuals(drag, restore);
+  if (activeDrag === drag)
+    activeDrag = null;
+}
+function startVisualDrag(drag, event) {
+  if (drag.started || !isDragAndDropDrawerTabsEnabled() || !isLifecycleCurrent(drag.generation))
+    return;
+  drag.started = true;
+  const rect = drag.source.getBoundingClientRect();
+  drag.offsetX = event.clientX - rect.left;
+  drag.offsetY = event.clientY - rect.top;
+  drag.width = rect.width;
+  drag.height = rect.height;
+  drag.source.classList.add("canvas-tab-list-dnd-placeholder");
+  drag.overlay = createOverlay(drag.source);
+  document.body.style.userSelect = "none";
+  document.body.style.cursor = "grabbing";
+  document.body.classList.add("canvas-tab-list-dnd-dragging");
+  moveOverlay(drag, event.clientX, event.clientY);
+  scheduleFrame(drag);
+}
+function noOpDrop(drag, target) {
+  const model = getModel();
+  if (!model)
+    return true;
+  const organization = organizationFor(model);
+  const sourceIndex = organization[drag.from].findIndex((item) => itemId(item) === drag.id);
+  const parent = organization[drag.from].find((item) => item.type === "folder" && item.children.some((ref) => referenceId(ref) === drag.id));
+  const parentId = parent?.type === "folder" ? parent.id : undefined;
+  const childIndex = parent?.type === "folder" ? parent.children.findIndex((ref) => referenceId(ref) === drag.id) : -1;
+  return drag.from === target.side && parentId === target.folder && (parentId ? childIndex === target.index : sourceIndex === target.index);
+}
+function makeSession(source, id, item, from, event) {
+  const session = {};
+  Object.assign(session, {
+    id,
+    source,
+    sourceItem: item,
+    from,
+    originalParent: source.parentElement,
+    originalNextSibling: source.nextSibling,
+    startX: event.clientX,
+    startY: event.clientY,
+    offsetX: 0,
+    offsetY: 0,
+    width: 0,
+    height: 0,
+    overlay: null,
+    overlayX: 0,
+    overlayY: 0,
+    started: false,
+    target: null,
+    targetKey: null,
+    frame: null,
+    armTimer: null,
+    touchReady: event.pointerType !== "touch" && event.pointerType !== "pen",
+    generation: currentLifecycleGeneration(),
+    cancel: false
+  });
+  session.contextMenu = (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+  };
+  session.key = (ev) => {
+    if (ev.key !== "Escape")
+      return;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    if (session.started)
+      suppressClickUntil = Date.now() + 250;
+    session.cancel = true;
+    finishSession(session, true);
+  };
+  session.pointerCancel = () => {
+    session.cancel = true;
+    finishSession(session, true);
+  };
+  session.move = (ev) => {
+    if (activeDrag !== session || !isLifecycleCurrent(session.generation)) {
+      session.cancel = true;
+      finishSession(session, true);
+      return;
+    }
+    const distance = Math.hypot(ev.clientX - session.startX, ev.clientY - session.startY);
+    if (!session.started && !session.touchReady) {
+      if (distance > ACTIVATION_DISTANCE_PX)
+        finishSession(session, true);
+      return;
+    }
+    if (!session.started) {
+      if (distance < ACTIVATION_DISTANCE_PX)
+        return;
+      startVisualDrag(session, ev);
+    }
+    if (!session.started)
+      return;
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    moveOverlay(session, ev.clientX, ev.clientY);
+    scheduleFrame(session);
+  };
+  session.up = (event_) => {
+    removeListeners(session);
+    if (!session.started || session.cancel || !isLifecycleCurrent(session.generation)) {
+      finishSession(session, true);
+      return;
+    }
+    event_.preventDefault();
+    event_.stopImmediatePropagation();
+    suppressClickUntil = Date.now() + 250;
+    moveOverlay(session, event_.clientX, event_.clientY);
+    const finalTarget = calculateTarget(session);
+    if (finalTarget)
+      setDropTarget(session, finalTarget);
+    const target = session.target;
+    if (!target || noOpDrop(session, target)) {
+      settleOverlay(session, target ?? { side: session.from, index: 0 }).finally(() => finishSession(session, true));
+      return;
+    }
+    const settle = settleOverlay(session, target);
+    settle.then(async () => {
+      if (activeDrag !== session || !isLifecycleCurrent(session.generation))
+        return;
+      try {
+        await commitOrganization((organization) => relocateOrganizationItem(organization, session.id, target.side, target.index, target.folder));
+      } catch (error) {
+        showOrganizationError(error);
+        restoreSource(session);
+      } finally {
+        if (activeDrag === session) {
+          cleanupVisuals(session, false);
+          activeDrag = null;
+          Promise.resolve().then(() => (init_folder_ui(), {})).then((module) => renderFolders());
+          Promise.resolve().then(() => (init_buttons(), {})).then((m) => logTabButtonCensus("org-drag-commit", { always: true }));
+        }
+      }
+    });
+  };
+  return session;
+}
+function suppressSyntheticClick2(event) {
+  if (Date.now() >= suppressClickUntil)
+    return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}
+function installOrganizationDrag() {
+  injectDndStyles();
+  const down = (event) => {
+    if (!getModel()?.organization || !isDragAndDropDrawerTabsEnabled() || event.button !== 0 || activeDrag)
+      return;
+    if (isMobileViewport() || isPointerResizeActive())
+      return;
+    const source = resolveSource(event.target);
+    if (!source)
+      return;
+    const surfaces = getSurfaces();
+    const surface = surfaces.find((candidate) => surfaceContainsSource(candidate, source));
+    if (!surface)
+      return;
+    const model = getModel();
+    const id = sourceId(source);
+    if (!model || !id)
+      return;
+    const location2 = findItemLocation(id, organizationFor(model));
+    if (!location2 || location2.side !== surface.side)
+      return;
+    const session = makeSession(source, id, location2.item, surface.side, event);
+    activeDrag = session;
+    if (!session.touchReady) {
+      session.armTimer = setTimeout(() => {
+        session.armTimer = null;
+        if (activeDrag !== session || session.cancel)
+          return;
+        session.touchReady = true;
+        startVisualDrag(session, event);
+      }, LONG_PRESS_MS2);
+    }
+    document.addEventListener("pointermove", session.move, { capture: true, passive: false });
+    document.addEventListener("pointerup", session.up, true);
+    document.addEventListener("pointercancel", session.pointerCancel, true);
+    document.addEventListener("keydown", session.key, true);
+    document.addEventListener("contextmenu", session.contextMenu, true);
+  };
+  document.addEventListener("pointerdown", down, true);
+  document.addEventListener("click", suppressSyntheticClick2, true);
+  return () => {
+    document.removeEventListener("pointerdown", down, true);
+    document.removeEventListener("click", suppressSyntheticClick2, true);
+    if (activeDrag)
+      finishSession(activeDrag, true);
+  };
+}
+var ACTIVATION_DISTANCE_PX = 6, LONG_PRESS_MS2 = 200, SETTLE_DURATION_MS3 = 140, SETTLE_MIN_DISTANCE_PX3 = 2, activeDrag = null, suppressClickUntil = 0, flipToken = 0, flipTokens;
+var init_organization_drag = __esm(() => {
+  init_dispatch();
+  init_state();
+  init_main_mirror_drawer();
+  init_secondary();
+  init_mobile_exclusion();
+  init_handles();
+  init_tab_list_dnd();
+  init_organization_actions();
+  flipTokens = new WeakMap;
+});
+
+// src/tabs/folder-ui.ts
+function injectFolderStyles() {
+  if (document.getElementById("canvas-folder-styles"))
+    return;
+  const style = document.createElement("style");
+  style.id = "canvas-folder-styles";
+  style.textContent = `
+    [data-canvas-folder-member] { display:none !important; }
+    .canvas-folder-button { width:100%;height:48px;flex-shrink:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1px;border:0;border-radius:8px;background:transparent;color:var(--lumiverse-text-muted);cursor:pointer;transition:background .15s,color .15s; }
+    .canvas-folder-button:hover { background:var(--lumiverse-primary-010);color:var(--lumiverse-text); }
+    .canvas-folder-button.sidebar-ux-tab-active { background:var(--lumiverse-primary-015);color:var(--lumiverse-primary); }
+    .canvas-folder-button.sidebar-ux-tab-labeled { height:56px; }
+    .canvas-folder-button .sidebar-ux-tab-label { font-size:calc(10px * var(--lumiverse-font-scale,1));max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
+    .canvas-tab-divider { width:28px;height:1px;margin:8px auto;flex-shrink:0;background:var(--lumiverse-border,var(--lumiverse-primary-020)); }
+    html.sidebar-ux-location-top .canvas-tab-divider,html.sidebar-ux-location-bottom .canvas-tab-divider,[data-strip-axis="horizontal"] .canvas-tab-divider { width:1px;height:28px;margin:0 4px; }
+    .sidebar-ux-panel[data-canvas-folder-browser] > .sidebar-ux-panel-content { display:none !important; }
+    .canvas-folder-browser { flex:1;min-height:0;overflow:auto;padding:12px;color:var(--lumiverse-text); }
+    .canvas-folder-toolbar { display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;color:var(--lumiverse-text-muted);font-size:calc(12px * var(--lumiverse-font-scale,1)); }
+    .canvas-folder-actions { display:flex;gap:4px; }
+    .canvas-folder-toolbar button { display:flex;align-items:center;justify-content:center;min-width:32px;min-height:32px;border:0;background:transparent;color:inherit;padding:6px 8px;border-radius:6px;cursor:pointer; }
+    .canvas-folder-toolbar button[aria-pressed="true"],.canvas-folder-toolbar button:hover { background:var(--lumiverse-primary-010);color:var(--lumiverse-text); }
+    .canvas-folder-items { display:flex;flex-direction:column; }
+    .canvas-folder-items[data-view="grid"] { display:grid;grid-template-columns:repeat(auto-fit,minmax(min(160px,100%),1fr));gap:8px; }
+    .canvas-folder-child { display:flex;align-items:center;gap:12px;text-align:left;width:100%;min-width:0;padding:12px;border:0;border-bottom:1px solid var(--lumiverse-border,var(--lumiverse-primary-010));border-radius:0;background:transparent;color:var(--lumiverse-text);cursor:pointer; }
+    .canvas-folder-child:hover { background:var(--lumiverse-primary-008); }
+    [data-view="grid"] .canvas-folder-child { border:1px solid var(--lumiverse-border,var(--lumiverse-primary-010));border-radius:8px;align-items:flex-start; }
+    .canvas-folder-child svg { width:20px;height:20px;flex-shrink:0; }
+    .canvas-folder-copy { display:flex;flex-direction:column;gap:4px;flex:1;min-width:0; }
+    .canvas-folder-copy strong { font-size:calc(13px * var(--lumiverse-font-scale,1));font-weight:500;overflow-wrap:anywhere; }
+    .canvas-folder-copy small,.canvas-folder-closed,.canvas-folder-empty { color:var(--lumiverse-text-muted);font-size:calc(12px * var(--lumiverse-font-scale,1)); }
+    .canvas-folder-empty { padding:24px 12px;text-align:center; }
+    [data-canvas-folder-browser] [data-canvas-os-minimize] { display:none !important; }
+    .canvas-folder-button:focus-visible,.canvas-folder-child:focus-visible,.canvas-folder-toolbar button:focus-visible { outline:2px solid var(--lumiverse-primary);outline-offset:-2px; }
+    .canvas-organization-error { position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:12000;padding:12px 16px;border:1px solid var(--lumiverse-border);border-radius:8px;background:var(--lumiverse-bg);color:var(--lumiverse-text); }
+    .canvas-os-start-menu__drawer-label { display:block;padding:6px 12px;color:var(--lumiverse-text-muted);font-size:11px; }
+    .canvas-os-start-menu__folder { display:flex;align-items:center;gap:10px;width:100%;padding:10px 12px;border:0;border-radius:8px;background:transparent;color:var(--lumiverse-text);font:inherit;text-align:left;cursor:pointer; }
+    .canvas-os-start-menu__folder:hover { background:var(--lumiverse-primary-008); }
+    .canvas-os-start-menu__folder > span:nth-child(2) { flex:1; }
+    .canvas-os-start-menu__folder svg { display:block;width:18px;height:18px;color:var(--lumiverse-text-muted); }
+    .canvas-os-start-menu__folder-children { margin-left:18px;padding-left:6px;border-left:1px solid var(--lumiverse-primary-015); }
+    @media(max-width:600px) {
+      .sidebar-ux-main-mirror-wrapper .canvas-tab-divider,.sidebar-ux-secondary-wrapper .canvas-tab-divider { width:1px;height:28px;margin:0 4px; }
+    }
+    @media(prefers-reduced-motion:reduce) { .canvas-folder-button { transition:none; } }
+  `;
+  document.head.appendChild(style);
+}
+async function browseFolder(side, id) {
+  const generation = currentLifecycleGeneration();
+  const model = getModel();
+  if (!model || !folderFor(model, side, id))
+    return;
+  await dispatchBatch([{ t: "browseFolder", side, id }, { t: "setDrawer", side, open: true }]);
+  if (!isLifecycleCurrent(generation))
+    return;
+  if (side === "primary")
+    openCanvasMainDrawer();
+  else
+    openSecondarySidebar();
+  renderFolders();
+}
+function isFolderListingOnScreen(side, id) {
+  if (getModel()?.folderBrowser?.[side] !== id)
+    return false;
+  const panel = side === "primary" ? getMainMirrorPanel() : getSecondaryPanel();
+  if (!panel?.hasAttribute("data-canvas-folder-browser") || typeof window === "undefined")
+    return false;
+  const rect = panel.getBoundingClientRect();
+  const style = getComputedStyle(panel);
+  return rect.width > 1 && rect.height > 1 && rect.right > 0 && rect.left < window.innerWidth && rect.bottom > 0 && rect.top < window.innerHeight && style.visibility !== "hidden" && style.display !== "none";
+}
+function toggleFolder(side, id) {
+  const listing = isFolderListingOnScreen(side, id);
+  if (isOsModeEnabled()) {
+    if (listing) {
+      const generation = currentLifecycleGeneration();
+      return dispatchBatch([{ t: "setDrawer", side, open: false }]).then(() => {
+        if (!isLifecycleCurrent(generation))
+          return;
+        if (!commandDrawerOpen(side, false)) {
+          if (side === "primary")
+            closeCanvasMainDrawer();
+          else
+            closeSecondarySidebar();
+        }
+        renderFolders();
+      });
+    }
+    return browseFolder(side, id);
+  }
+  if (listing && (!isMobileViewport() || isTaskbarModeEnabled())) {
+    if (side === "primary")
+      closeCanvasMainDrawer();
+    else
+      closeSecondarySidebar();
+    renderFolders();
+    return Promise.resolve();
+  }
+  return browseFolder(side, id);
+}
+async function launchFolderChild(key, side) {
+  const generation = currentLifecycleGeneration();
+  const host = getHost(), model = getModel(), live = host?.resolve(key);
+  if (!host || !model || !live)
+    return;
+  if (isOsModeEnabled()) {
+    const actions = await Promise.resolve().then(() => (init_actions(), {}));
+    if (!isLifecycleCurrent(generation))
+      return;
+    await openWindowInOwningDrawerByLiveId(live);
+  } else {
+    await dispatchBatch([{ t: "activate", key, side }, { t: "setDrawer", side, open: true }]);
+    if (!isLifecycleCurrent(generation))
+      return;
+    await host.activate(side, live);
+    if (!isLifecycleCurrent(generation))
+      return;
+    if (side === "primary")
+      openCanvasMainDrawer();
+    else
+      openSecondarySidebar();
+  }
+  if (!isLifecycleCurrent(generation))
+    return;
+  renderFolders();
+  const panel = side === "primary" ? getMainMirrorPanel() : getSecondaryPanel();
+  const focus = panel?.querySelector(".sidebar-ux-panel-title");
+  if (focus) {
+    focus.tabIndex = -1;
+    focus.focus();
+  }
+}
+function selectableChildren(folder) {
+  const model = getModel(), host = getHost();
+  if (!model || !host)
+    return [];
+  return folder.children.flatMap((ref) => ref.key && browserVisible(model, ref.key) && host.resolve(ref.key) && host.findKey(host.resolve(ref.key)) && !isGhostPresentationPending(ref.key) ? [ref.key] : []);
+}
+function liveSideOf(id, fallback) {
+  const org = getModel()?.organization;
+  const matches = (item) => itemId(item) === id || item.type === "folder" && item.id === id;
+  if (org?.primary.some(matches))
+    return "primary";
+  if (org?.secondary.some(matches))
+    return "secondary";
+  return fallback;
+}
+function renderOrganizationStrip(side) {
+  const model = getModel(), host = getHost();
+  if (!model?.organization || !host)
+    return;
+  const list = side === "primary" ? getMainMirrorTabList() : getSecondaryTabList();
+  if (!list)
+    return;
+  const main = list.querySelector(".sidebar-ux-tab-list-main") ?? list;
+  const buttons = Array.from(main.querySelectorAll("button[data-tab-id]"));
+  const sideOrganization = organizationFor(model)[side];
+  for (const button of buttons) {
+    const live = button.getAttribute("data-tab-id"), key = live ? host.findKey(live) : null;
+    if (key)
+      button.classList.toggle("sidebar-ux-tab-active", model.drawers[side].open && model.active[side] === key);
+    if (key && folderContaining(model, side, key)) {
+      button.setAttribute("data-canvas-folder-member", "");
+      button.removeAttribute("data-canvas-organization");
+    } else {
+      button.removeAttribute("data-canvas-folder-member");
+      const root = sideOrganization.find((item) => item.type === "tab" && item.key === key);
+      if (root)
+        button.setAttribute("data-canvas-organization", itemId(root));
+      else
+        button.removeAttribute("data-canvas-organization");
+    }
+  }
+  const desired = [];
+  const wanted = new Set;
+  for (const item of organizationFor(model)[side]) {
+    const id = itemId(item);
+    if (item.type === "tab") {
+      const button = buttons.find((btn) => item.key && host.findKey(btn.getAttribute("data-tab-id") ?? "") === item.key);
+      if (button) {
+        wanted.add(id);
+        button.setAttribute("data-canvas-organization", id);
+        desired.push(button);
+      }
+      continue;
+    }
+    wanted.add(id);
+    let node = Array.from(main.children).find((el) => el.getAttribute("data-canvas-organization") === id);
+    if (!node) {
+      node = document.createElement(item.type === "folder" ? "button" : "div");
+      node.setAttribute("data-canvas-organization", id);
+      if (item.type === "folder") {
+        const button = node;
+        button.type = "button";
+        button.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          toggleFolder(liveSideOf(item.id, side), item.id);
+        });
+        button.addEventListener("contextmenu", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          Promise.resolve().then(() => (init_tab_context_menu(), {})).then((m) => showOrganizationMenu(ev.clientX, ev.clientY, liveSideOf(id, side), id, button));
+        });
+        wireLongPress(button);
+      } else {
+        node.setAttribute("role", "separator");
+        node.addEventListener("contextmenu", (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          Promise.resolve().then(() => (init_tab_context_menu(), {})).then((m) => showOrganizationMenu(ev.clientX, ev.clientY, liveSideOf(id, side), id, node));
+        });
+        wireLongPress(node);
+      }
+    }
+    if (item.type === "divider") {
+      node.className = "canvas-tab-divider";
+      node.title = item.label ?? "";
+      node.setAttribute("aria-label", item.label || "Divider");
+    } else {
+      const keys = selectableChildren(item), labeled = isShowTabLabels(), active = model.drawers[side].open && (model.folderBrowser?.[side] === item.id || item.children.some((ref) => ref.key === model.active[side]));
+      node.className = `canvas-folder-button ${side === "primary" ? "sidebar-ux-main-tab-mirror-btn" : "sidebar-ux-tab-btn"}${labeled ? " sidebar-ux-tab-labeled" : ""}${active ? " sidebar-ux-tab-active" : ""}`;
+      node.style.display = keys.length || model.folderBrowser?.[side] === item.id ? "" : "none";
+      node.title = `${item.name} (${keys.length} ${keys.length === 1 ? "tab" : "tabs"})`;
+      node.setAttribute("aria-label", node.title);
+      const html = folderIconSvg(item);
+      if (node.getAttribute("data-folder-icon") !== html) {
+        node.innerHTML = html;
+        node.setAttribute("data-folder-icon", html);
+      }
+      let label = node.querySelector(".sidebar-ux-tab-label");
+      if (labeled && !label) {
+        label = document.createElement("span");
+        label.className = "sidebar-ux-tab-label";
+        node.appendChild(label);
+      }
+      if (label) {
+        if (label.textContent !== item.name)
+          label.textContent = item.name;
+        label.hidden = !labeled;
+      }
+    }
+    desired.push(node);
+  }
+  for (const el of Array.from(main.querySelectorAll("[data-canvas-organization]")))
+    if (!wanted.has(el.getAttribute("data-canvas-organization")))
+      el.remove();
+  desired.push(...buttons.filter((button) => button.hasAttribute("data-canvas-folder-member")));
+  let cursor = main.firstChild;
+  for (const node of desired) {
+    if (node !== cursor)
+      main.insertBefore(node, cursor);
+    cursor = node.nextSibling;
+  }
+}
+function renderFolders() {
+  const model = getModel(), host = getHost();
+  if (!model || !host || typeof document === "undefined")
+    return;
+  injectFolderStyles();
+  if (model.organization) {
+    const org = organizationFor(model);
+    const resolve = (ref) => {
+      const key = ref.key ? host.findKey(ref.key) : host.findKey(ref.tabId ?? "");
+      return key ? { key } : ref;
+    };
+    const map = (side) => org[side].map((item) => item.type === "tab" ? { type: "tab", ...resolve(item) } : item.type === "folder" ? { ...item, children: item.children.map(resolve) } : item);
+    const healed = { version: 1, primary: map("primary"), secondary: map("secondary") };
+    if (JSON.stringify(healed) !== JSON.stringify(org)) {
+      dispatch({ t: "setOrganization", organization: healed });
+      return;
+    }
+  }
+  const catalog = getFullCatalog();
+  for (const side of ["primary", "secondary"]) {
+    renderOrganizationStrip(side);
+    const panel = side === "primary" ? getMainMirrorPanel() : getSecondaryPanel();
+    if (!panel)
+      continue;
+    const folder = folderFor(model, side, model.folderBrowser?.[side]);
+    let browser = panel.querySelector(".canvas-folder-browser");
+    if (!folder) {
+      const hadFocus = !!browser?.contains(document.activeElement);
+      panel.removeAttribute("data-canvas-folder-browser");
+      browser?.remove();
+      signatures.delete(panel);
+      if (hadFocus) {
+        const title = panel.querySelector(".sidebar-ux-panel-title");
+        if (title) {
+          title.tabIndex = -1;
+          title.focus();
+        }
+      }
+      continue;
+    }
+    panel.setAttribute("data-canvas-folder-browser", folder.id);
+    const title = panel.querySelector(".sidebar-ux-panel-title");
+    if (title && title.textContent !== folder.name)
+      title.textContent = folder.name;
+    const keys = selectableChildren(folder);
+    const signature = JSON.stringify([folder, keys, keys.map((key) => [host.resolve(key), model.closed.includes(key)]), catalog.map((tab) => [tab.id, tab.title, tab.description])]);
+    if (signatures.get(panel) === signature && browser)
+      continue;
+    const hadFocus = !!browser?.contains(document.activeElement);
+    const focused = hadFocus ? document.activeElement?.getAttribute("data-folder-child") : null;
+    const focusedAction = hadFocus ? document.activeElement?.getAttribute("data-folder-action") : null;
+    browser?.remove();
+    browser = document.createElement("div");
+    browser.className = "canvas-folder-browser";
+    const toolbar = document.createElement("div");
+    toolbar.className = "canvas-folder-toolbar";
+    const count = document.createElement("span");
+    count.textContent = `${keys.length} ${keys.length === 1 ? "tab" : "tabs"}`;
+    const actions = document.createElement("div");
+    actions.className = "canvas-folder-actions";
+    actions.setAttribute("role", "group");
+    actions.setAttribute("aria-label", "Folder view");
+    for (const view of ["list", "grid"]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">${view === "list" ? '<path d="M8 6h13M8 12h13M8 18h13M3 6h1M3 12h1M3 18h1"/>' : '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>'}</svg>`;
+      button.title = `${view === "list" ? "List" : "Grid"} view`;
+      button.setAttribute("aria-label", button.title);
+      button.setAttribute("aria-pressed", String((folder.view ?? "list") === view));
+      button.setAttribute("data-folder-action", view);
+      button.addEventListener("click", () => {
+        const current = getModel();
+        if (!current)
+          return;
+        const org = organizationFor(current);
+        dispatch({ t: "setOrganization", organization: { ...org, [side]: org[side].map((item) => item.type === "folder" && item.id === folder.id ? { ...item, view } : item) } });
+      });
+      actions.appendChild(button);
+    }
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>';
+    edit.title = "Configure tabs";
+    edit.setAttribute("aria-label", edit.title);
+    edit.addEventListener("click", () => configure(folder.id));
+    actions.appendChild(edit);
+    toolbar.append(count, actions);
+    browser.appendChild(toolbar);
+    const items = document.createElement("div");
+    items.className = "canvas-folder-items";
+    items.setAttribute("data-view", folder.view ?? "list");
+    for (const key of keys) {
+      const id = host.resolve(key), tab = catalog.find((t) => t.id === id), button = document.createElement("button");
+      button.type = "button";
+      button.className = "canvas-folder-child";
+      button.setAttribute("data-folder-child", key);
+      const icon = document.createElement("span");
+      icon.innerHTML = tab?.iconSvg ?? BUILTIN_ICON_SVGS[id] ?? "";
+      button.appendChild(icon);
+      const copy = document.createElement("span");
+      copy.className = "canvas-folder-copy";
+      const name = document.createElement("strong");
+      name.textContent = tab?.title ?? id;
+      copy.appendChild(name);
+      if (tab?.description) {
+        const description = document.createElement("small");
+        description.textContent = tab.description;
+        copy.appendChild(description);
+      }
+      button.appendChild(copy);
+      const status = document.createElement("span");
+      status.className = "canvas-folder-closed";
+      status.textContent = isOsModeEnabled() && model.closed.includes(key) ? "Closed" : "›";
+      button.appendChild(status);
+      button.addEventListener("click", () => {
+        launchFolderChild(key, side);
+      });
+      button.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        Promise.resolve().then(() => (init_tab_context_menu(), {})).then((m) => showAssignmentMenu(ev.clientX, ev.clientY, id, tab?.title ?? id, button));
+      });
+      wireLongPress(button);
+      items.appendChild(button);
+    }
+    if (!keys.length) {
+      const empty = document.createElement("div");
+      empty.className = "canvas-folder-empty";
+      empty.textContent = "This folder has no visible tabs right now.";
+      items.appendChild(empty);
+    }
+    browser.appendChild(items);
+    panel.appendChild(browser);
+    signatures.set(panel, signature);
+    const focusTarget = focused ? Array.from(browser.querySelectorAll("[data-folder-child]")).find((el) => el.getAttribute("data-folder-child") === focused) : focusedAction ? browser.querySelector(`[data-folder-action="${CSS.escape(focusedAction)}"]`) : null;
+    if (hadFocus)
+      (focusTarget ?? browser.querySelector("button"))?.focus();
+  }
+}
+function mountFolders() {
+  const generation = currentLifecycleGeneration();
+  observed = new WeakSet;
+  const schedule = () => {
+    if (isOrganizationDragActive() || scheduled)
+      return;
+    scheduled = true;
+    queueMicrotask(() => {
+      scheduled = false;
+      if (!isOrganizationDragActive() && isLifecycleCurrent(generation)) {
+        const model = getModel();
+        if (model && !model.organization)
+          dispatch({ t: "setOrganization", organization: organizationFor(model) });
+        else
+          renderFolders();
+      }
+    });
+  };
+  const stopNavigation = observeExplicitHostNavigation();
+  const stopDrag = installOrganizationDrag();
+  stop?.();
+  stop = onModelChanged(schedule);
+  observer = new MutationObserver(schedule);
+  const watch = () => {
+    for (const list of [getMainMirrorTabList(), getSecondaryTabList()])
+      if (list && !observed.has(list)) {
+        observed.add(list);
+        observer?.observe(list, { childList: true, subtree: true });
+      }
+    schedule();
+  };
+  document.addEventListener(DRAWER_SHELL_CREATED_EVENT, watch);
+  watch();
+  return () => {
+    stopNavigation();
+    stopDrag();
+    stop?.();
+    stop = null;
+    observer?.disconnect();
+    observer = null;
+    document.removeEventListener(DRAWER_SHELL_CREATED_EVENT, watch);
+    document.getElementById("canvas-folder-styles")?.remove();
+    for (const el of document.querySelectorAll("[data-canvas-folder-member],[data-canvas-folder-browser]")) {
+      el.removeAttribute("data-canvas-folder-member");
+      el.removeAttribute("data-canvas-folder-browser");
+    }
+    document.querySelectorAll(".canvas-folder-browser,[data-canvas-organization]").forEach((el) => el.remove());
+  };
+}
+function wireLongPress(node) {
+  let timer = null, x = 0, y = 0, suppress = false;
+  const clear = () => {
+    if (timer)
+      clearTimeout(timer);
+    timer = null;
+  };
+  node.addEventListener("pointerdown", (event) => {
+    if (event.pointerType !== "touch" && event.pointerType !== "pen")
+      return;
+    clear();
+    suppress = false;
+    press++;
+    x = event.clientX;
+    y = event.clientY;
+    const generation = currentLifecycleGeneration();
+    timer = setTimeout(() => {
+      if (!node.isConnected || !isLifecycleCurrent(generation))
+        return;
+      suppress = true;
+      node.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: x, clientY: y }));
+    }, 450);
+  });
+  node.addEventListener("pointermove", (event) => {
+    if (Math.hypot(event.clientX - x, event.clientY - y) > 6)
+      clear();
+  });
+  let press = 0;
+  const release = () => {
+    clear();
+    if (suppress) {
+      const mine = press;
+      setTimeout(() => {
+        if (press === mine)
+          suppress = false;
+      }, 700);
+    }
+  };
+  node.addEventListener("pointerup", release);
+  node.addEventListener("pointercancel", release);
+  node.addEventListener("click", (event) => {
+    if (!suppress)
+      return;
+    suppress = false;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  }, true);
+}
+var stop = null, observer = null, scheduled = false, observed, signatures, configure = (id) => {
+  const generation = currentLifecycleGeneration();
+  Promise.resolve().then(() => (init_configure_modal(), {})).then((m) => {
+    if (isLifecycleCurrent(generation))
+      openConfigureTabsModal(id);
+  });
+};
+var init_folder_ui = __esm(() => {
+  init_dispatch();
+  init_main_mirror_drawer();
+  init_secondary();
+  init_drawer_shell();
+  init_configure_catalog();
+  init_builtin_icons();
+  init_drawer_sync();
+  init_state();
+  init_mobile_exclusion();
+  init_ghost_presentation();
+  init_folder_icons();
+  init_host_navigation();
+  init_organization_drag();
+  observed = new WeakSet;
+  signatures = new WeakMap;
 });
 
 // src/tabs/buttons.ts
@@ -13979,10 +17496,10 @@ function findMainTabButton(tabId) {
     dwarn("findMainTabButton: no sidebar found");
     return null;
   }
-  const byId = sidebar.querySelector(`button[data-tab-id="${cssEscape2(tabId)}"]`);
+  const byId = sidebar.querySelector(`button[data-tab-id="${cssEscape3(tabId)}"]`);
   if (byId)
     return byId;
-  const byTitle = sidebar.querySelector(`button[title="${cssEscape2(tabId)}"]`);
+  const byTitle = sidebar.querySelector(`button[title="${cssEscape3(tabId)}"]`);
   if (byTitle) {
     if (!byTitle.getAttribute("data-tab-id")) {
       byTitle.setAttribute("data-tab-id", tabId);
@@ -14005,7 +17522,43 @@ function findMainTabButton(tabId) {
   dwarn(`findMainTabButton: no button for id="${tabId}" (title="${tab.title}") found among ${buttons.length} buttons`);
   return null;
 }
-function cssEscape2(value) {
+function logTabButtonCensus(tag, opts) {
+  if (!isDebug() || typeof document === "undefined")
+    return;
+  const nodes = Array.from(document.querySelectorAll("button[data-tab-id], button[data-mirror-key]"));
+  const rows = [];
+  const counts = new Map;
+  for (const btn of nodes) {
+    const id = btn.getAttribute("data-tab-id") || btn.getAttribute("data-mirror-key") || "?";
+    let display = btn.style.display;
+    try {
+      if (!display && typeof getComputedStyle === "function")
+        display = getComputedStyle(btn).display;
+    } catch {}
+    const visible = display !== "none" && btn.getAttribute("aria-hidden") !== "true" && !btn.hasAttribute("data-canvas-folder-member");
+    if (!visible)
+      continue;
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+    const parent = btn.parentElement;
+    const parentName = (parent?.className?.toString() || parent?.id || "?").replace(/\s+/g, ".").slice(0, 48);
+    rows.push([
+      id,
+      `mirror=${btn.classList.contains("sidebar-ux-main-tab-mirror-btn")}`,
+      `key=${btn.getAttribute("data-mirror-key") ?? ""}`,
+      `org=${btn.getAttribute("data-canvas-organization") ?? ""}`,
+      `parent=${parentName}`
+    ].join("|"));
+  }
+  const dups = [...counts.entries()].filter(([, count]) => count > 1);
+  if (!dups.length && !opts?.always)
+    return;
+  dlog(`[tab-census] ${tag} visible=${rows.length} dups=${dups.map(([id, count]) => `${id}x${count}`).join(",") || "none"}`);
+  if (!dups.length)
+    return;
+  const ids = new Set(dups.map(([id]) => id));
+  dlog(`[tab-census] ${tag} ${rows.filter((row) => ids.has(row.split("|")[0] ?? "")).join(" || ")}`);
+}
+function cssEscape3(value) {
   if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
     return CSS.escape(value);
   }
@@ -14155,7 +17708,15 @@ function addSecondaryTabButton(tab) {
   labelSpan.textContent = deriveShortName(tab.title, tab.shortName);
   labelSpan.style.cssText = showLabels ? `opacity:1;height:auto;margin-top:1px;transition:opacity 0.2s ease, height 0.2s ease, margin 0.2s ease` : `display:none;visibility:hidden;opacity:0;height:0;min-height:0;margin-top:0;transition:opacity 0.2s ease, height 0.2s ease, margin 0.2s ease`;
   btn.appendChild(labelSpan);
+  bindHostDrawerTabWarmup(btn);
   btn.addEventListener("click", () => {
+    preloadHostDrawerTab(tab.id);
+    if (getModel()?.folderBrowser?.secondary) {
+      const key = getHost()?.findKey(tab.id);
+      if (key)
+        Promise.resolve().then(() => (init_folder_ui(), {})).then((m) => launchFolderChild(key, "secondary"));
+      return;
+    }
     if (isOsModeEnabled()) {
       Promise.resolve().then(() => (init_actions(), {})).then((m) => toggleWindowByLiveId(tab.id, "secondary"));
       return;
@@ -14198,8 +17759,16 @@ function addSecondaryTabButton(tab) {
   Promise.resolve().then(() => (init_tab_position(), {})).then((m) => reconcileTabListPin());
 }
 function removeSecondaryTabButton(tabId) {
-  const btn = getSecondaryTabList()?.querySelector(`[data-tab-id="${CSS.escape(tabId)}"]`) ?? getSecondaryWrapper()?.querySelector(`[data-tab-id="${CSS.escape(tabId)}"]`);
+  const sel = `[data-tab-id="${cssEscape3(tabId)}"]`;
+  const btn = getSecondaryTabList()?.querySelector(sel) ?? getSecondaryWrapper()?.querySelector(sel);
   btn?.remove();
+  if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+    for (const el of Array.from(document.querySelectorAll(`.sidebar-ux-tab-list-main ${sel}`))) {
+      if (el.classList?.contains?.("sidebar-ux-main-tab-mirror-btn"))
+        continue;
+      el.remove();
+    }
+  }
   Promise.resolve().then(() => (init_tab_position(), {})).then((m) => reconcileTabListPin());
 }
 function findNeighborSecondaryButtonFor(tabId) {
@@ -14415,6 +17984,7 @@ var init_buttons = __esm(() => {
   init_assignment();
   init_dispatch();
   init_tab_context_menu();
+  init_host_preload();
   init_canvas_hidden();
   init_ghost_presentation();
   _buttonTabIdLogged = new Set;
@@ -15280,11 +18850,12 @@ function bumpResizeHandles() {
   mountResizeHandles();
 }
 function persistCanvasMainOpenState() {
+  const phoneViewport = isMobileViewport();
   Promise.resolve().then(() => (init_dispatch(), {})).then((m) => dispatch({
     t: "setDrawer",
     side: "primary",
     open: _open,
-    width: readWidthCssVar(MAIN_MIRROR_WIDTH_VAR, 420)
+    ...phoneViewport ? {} : { width: readWidthCssVar(MAIN_MIRROR_WIDTH_VAR, 420) }
   })).catch((err) => {
     dwarn(`[main-mirror] setDrawer(primary) dispatch failed: ${err}`);
   });
@@ -15384,8 +18955,12 @@ function setCanvasMainNoActive(noActive) {
   }
 }
 function onMainMirrorTabActivated(title, opts) {
-  if (!_active3)
+  if (!_active3) {
+    if (opts?.diagnosticTag) {
+      dlog(`[main-mirror] move-content-diagnostic ${JSON.stringify({ tag: opts.diagnosticTag, phase: "mirror-inactive" })}`);
+    }
     return;
+  }
   if (title)
     setCanvasMainTitle(title);
   try {
@@ -15399,12 +18974,125 @@ function onMainMirrorTabActivated(title, opts) {
     });
   } catch {}
   ensureHostContentParked();
+  if (opts?.diagnosticTag) {
+    logMainMoveContentDiagnostic(opts.diagnosticTag, "after-immediate-park");
+  }
   if (opts?.open === false) {
     dlog("[main-mirror] activation without open (restore re-assert)");
   } else {
     openCanvasMainDrawer();
   }
-  requestAnimationFrame(() => ensureHostContentParked());
+  const diagnosticShell = _shell;
+  const followReplacement = (phase) => {
+    if (!_active3 || _shell !== diagnosticShell)
+      return;
+    if (opts?.stillSelected && !opts.stillSelected())
+      return;
+    ensureHostContentParked();
+    if (opts?.diagnosticTag)
+      logMainMoveContentDiagnostic(opts.diagnosticTag, phase);
+  };
+  requestAnimationFrame(() => followReplacement("after-next-frame-park"));
+  if (opts?.stillSelected || opts?.diagnosticTag) {
+    for (const delay of [100, 500, 1500]) {
+      setTimeout(() => followReplacement(`after-${delay}ms`), delay);
+    }
+  }
+}
+function logMainMoveContentDiagnostic(tag, phase) {
+  const describe = (node) => {
+    if (!node)
+      return null;
+    const el = node;
+    let rect = null;
+    let computed = null;
+    try {
+      const r = el.getBoundingClientRect();
+      rect = {
+        x: Math.round(r.x),
+        y: Math.round(r.y),
+        width: Math.round(r.width),
+        height: Math.round(r.height)
+      };
+    } catch {}
+    try {
+      if (typeof getComputedStyle === "function") {
+        const s = getComputedStyle(el);
+        computed = {
+          display: s.display,
+          visibility: s.visibility,
+          opacity: s.opacity,
+          pointerEvents: s.pointerEvents
+        };
+      }
+    } catch {}
+    const childSummary = (child) => {
+      const c = child;
+      return {
+        tag: c.tagName,
+        className: String(c.className ?? "").slice(0, 100),
+        id: c.id || undefined,
+        tabId: c.getAttribute?.("data-tab-id") ?? undefined,
+        moved: c.hasAttribute?.("data-canvas-moved") ?? false,
+        childCount: c.children?.length ?? 0,
+        grandchildren: Array.from(c.children ?? []).slice(0, 3).map((g) => {
+          const e = g;
+          return `${e.tagName}.${String(e.className ?? "").slice(0, 60)}`;
+        })
+      };
+    };
+    return {
+      tag: el.tagName,
+      className: String(el.className ?? "").slice(0, 120),
+      id: el.id || undefined,
+      connected: el.isConnected,
+      parent: el.parentElement ? `${el.parentElement.tagName}.${String(el.parentElement.className ?? "").slice(0, 80)}` : null,
+      inline: {
+        display: el.style?.display ?? "",
+        visibility: el.style?.visibility ?? "",
+        opacity: el.style?.opacity ?? "",
+        position: el.style?.position ?? ""
+      },
+      computed,
+      rect,
+      childCount: el.children?.length ?? 0,
+      children: Array.from(el.children ?? []).slice(0, 4).map(childSummary)
+    };
+  };
+  let hostDrawer = null;
+  try {
+    const state = findHostStoreApi()?.getState?.();
+    if (state) {
+      hostDrawer = {
+        drawerTab: state.drawerTab ?? null,
+        drawerOpen: state.drawerOpen ?? null,
+        pendingActiveTabReset: state.pendingActiveTabReset ?? null
+      };
+    }
+  } catch {}
+  let activeButton = null;
+  try {
+    const button = getMainSidebar()?.querySelector('button.tabBtnActive, button[class*="tabBtnActive"]');
+    if (button) {
+      activeButton = {
+        tabId: button.getAttribute("data-tab-id"),
+        title: button.getAttribute("title"),
+        ariaHidden: button.getAttribute("aria-hidden"),
+        className: String(button.className ?? "").slice(0, 120)
+      };
+    }
+  } catch {}
+  const snapshot = {
+    tag,
+    phase,
+    canvas: { active: _active3, open: _open, title: _shell?.title.textContent ?? null },
+    hostDrawer,
+    activeButton,
+    queriedHostPanelContent: describe(getMainPanelContent()),
+    cachedPanelContent: describe(_contentEl),
+    shellContent: describe(_shell?.content ?? null)
+  };
+  dlog(`[main-mirror] move-content-diagnostic ${JSON.stringify(snapshot)}`);
 }
 function __resetMainMirrorForTest() {
   teardownMainMirror();
@@ -15430,6 +19118,7 @@ function syncMainMirrorToViewport() {
         _desktopWidth = cur > 0 ? cur : null;
       }
       const w = Math.round(window.innerWidth / readUiScale());
+      setPhoneWidthActive("primary", true);
       document.documentElement.style.setProperty(MAIN_MIRROR_WIDTH_VAR, `${w}px`);
       _shell.drawer.style.width = FULL_BLEED_WIDTH_EXPR;
       _shell.wrapper.style.transform = _open ? "translateX(0)" : `translateX(${closedTransformPx(_shell.side, w)}px)`;
@@ -15437,9 +19126,11 @@ function syncMainMirrorToViewport() {
       for (const h of Array.from(handles))
         h.remove();
     } else {
-      const w = _desktopWidth != null ? Math.ceil(clampSidebarWidth(_desktopWidth)) : readWidthCssVar(MAIN_MIRROR_WIDTH_VAR, 420);
+      const modelWidth = getModelDrawerWidth("primary");
+      const w = modelWidth != null ? Math.ceil(clampSidebarWidth(modelWidth)) : _desktopWidth != null ? Math.ceil(clampSidebarWidth(_desktopWidth)) : readWidthCssVar(MAIN_MIRROR_WIDTH_VAR, 420);
       _desktopWidth = null;
       document.documentElement.style.setProperty(MAIN_MIRROR_WIDTH_VAR, `${w}px`);
+      setPhoneWidthActive("primary", false);
       _shell.drawer.style.width = `var(${MAIN_MIRROR_WIDTH_VAR}, 420px)`;
       _shell.wrapper.style.transform = _open ? "translateX(0)" : `translateX(${closedTransformPx(_shell.side, w)}px)`;
       Promise.resolve().then(() => (init_main_tab_pin(), {})).then((m) => reconcileMainTabListPin()).catch(() => {});
@@ -15852,6 +19543,7 @@ function teardownMainMirror(opts) {
 }
 var CONTENT_MARK_ATTR = "data-canvas-main-panel-content", _active3 = false, _open = false, _shell = null, _pinSpacer2 = null, _tabListRestoreParent = null, _tabListRestoreNext = null, _contentEl = null, _contentRestoreParent = null, _contentRestoreNext = null, _mountedSide = null, _desktopWidth = null;
 var init_main_mirror_drawer = __esm(() => {
+  init_desktop_widths();
   init_store();
   init_state();
   init_log();
@@ -16023,6 +19715,8 @@ function diffHidden(model, side, resolved, world) {
   return diff.length > 0 ? modelHiddenIds : null;
 }
 function diffActive(model, side, resolved, world) {
+  if (model.folderBrowser?.[side])
+    return null;
   const modelActive = model.active[side];
   if (!modelActive)
     return null;
@@ -16259,6 +19953,7 @@ function commitModel(next) {
   _model = next;
   if (next === null)
     return;
+  noteModelDrawerWidths(next.drawers.primary.width, next.drawers.secondary.width);
   for (const cb of Array.from(_modelSubscribers)) {
     try {
       cb();
@@ -16310,8 +20005,8 @@ function mergeResolvedInto(current, rebuilt) {
     hidden: keepUser ? current.hidden : hidden,
     menuHidden: keepUser ? current.menuHidden : menuHidden,
     active: {
-      primary: current.active.primary ?? rebuilt.active.primary,
-      secondary: current.active.secondary ?? rebuilt.active.secondary
+      primary: current.folderBrowser?.primary ? null : current.active.primary ?? rebuilt.active.primary,
+      secondary: current.folderBrowser?.secondary ? null : current.active.secondary ?? rebuilt.active.secondary
     },
     drawers: keepUser ? current.drawers : rebuilt.drawers,
     side: keepUser ? current.side : rebuilt.side
@@ -16325,7 +20020,7 @@ function markPendingWindowUserIntent(intent) {
   if (_pendingLayout === null)
     return;
   const t = intent.t;
-  if (t === "setDrawer" || t === "swapSides" || t === "setHidden" || t === "setMenuHidden") {
+  if (t === "setDrawer" || t === "swapSides" || t === "setHidden" || t === "setMenuHidden" || t === "setOrganization" || t === "browseFolder") {
     _pendingWindowUserState = true;
   }
 }
@@ -16485,7 +20180,7 @@ function buildPersistedBlob(model, resolve) {
   const layout = serializeModelToLayout(model, resolve, _version);
   const isDual = model.secondary.length > 0;
   const os = _persistOsOverride ?? _persistOsBootOverride ?? isOsModeEnabled();
-  const base = os ? layout : { ...layout, closedTabIds: [], menuHiddenTabIds: [] };
+  const base = os ? layout : { ...layout, closedTabIds: [], menuHiddenTabIds: [], closeHidden: [], ...layout.leafState ? { leafState: { ...layout.leafState, closed: [], menuHidden: [] } } : {} };
   const s = getSettings();
   const lastPrimary = getLastLoadedLayout()?.primary ?? null;
   const basePrimary = base.primary ?? {};
@@ -16493,6 +20188,15 @@ function buildPersistedBlob(model, resolve) {
   const lastWidth = lastPrimary?.width;
   const frozenOpen = typeof lastOpen === "boolean" ? lastOpen : basePrimary.open;
   const frozenWidth = typeof lastWidth === "number" ? lastWidth : basePrimary.width;
+  if (os) {
+    if (isDual)
+      setOsDualLayoutSlot(base);
+    else
+      setOsSingleLayoutSlot(base);
+  } else if (isDual)
+    setDualLayoutSlot(base);
+  else
+    setSingleLayoutSlot(base);
   return {
     ...base,
     primary: {
@@ -16511,6 +20215,15 @@ function refreshDualProfileAfterExplicitMove(before, after, intents, resolve) {
     return null;
   const movedTargets = new Map;
   for (const intent of intents) {
+    if (intent.t === "setOrganization") {
+      for (const key of before.secondary)
+        if (after.primary.includes(key))
+          movedTargets.set(key, "primary");
+      for (const key of before.primary)
+        if (after.secondary.includes(key))
+          movedTargets.set(key, "secondary");
+      continue;
+    }
     if (intent.t !== "move")
       continue;
     const from = sideOfKey(before, intent.key);
@@ -16574,7 +20287,7 @@ function refreshDualProfileAfterExplicitMove(before, after, intents, resolve) {
   if (!movedFinalTabToPrimary)
     return null;
   const layout = serializeModelToLayout(after, resolve, _version);
-  const profile = os ? layout : { ...layout, closedTabIds: [], menuHiddenTabIds: [] };
+  const profile = os ? layout : { ...layout, closedTabIds: [], menuHiddenTabIds: [], closeHidden: [], ...layout.leafState ? { leafState: { ...layout.leafState, closed: [], menuHidden: [] } } : {} };
   if (os)
     setOsDualLayoutSlot(profile);
   else
@@ -16804,15 +20517,46 @@ async function applyMainMirrorMoveChrome(chrome, liveId) {
   if (!id || id === liveId)
     return;
   await Promise.resolve().then(() => init_buttons());
+  if (_model?.active.primary !== key)
+    return;
   const btn = findMainTabButton(id);
+  const title = btn?.getAttribute("title") || btn?.getAttribute("aria-label") || undefined;
+  const diagnosticTag = `move:${liveId}->${id}:${Date.now()}`;
+  const buttonState = btn ? {
+    connected: btn.isConnected,
+    tabId: btn.getAttribute("data-tab-id"),
+    title,
+    ariaHidden: btn.getAttribute("aria-hidden"),
+    className: String(btn.className ?? "").slice(0, 120),
+    display: btn.style?.display ?? ""
+  } : null;
+  let navigationResult = null;
   if (btn && btn.isConnected) {
     dlog(`[tabmove] apply chrome: re-asserting model active content (${id})`);
+    dlog(`[tabmove] main-content navigation ${JSON.stringify({ diagnosticTag, key, button: buttonState })}`);
     try {
-      btn.click();
-    } catch {}
+      await Promise.resolve().then(() => init_host_navigation());
+      if (_model?.active.primary !== key)
+        return;
+      navigationResult = navigateHostTab(id, btn);
+    } catch (err) {
+      dlog(`[tabmove] main-content navigation threw ${JSON.stringify({ diagnosticTag, error: String(err) })}`);
+    }
   } else {
     dlog("[tabmove] apply chrome: re-assert button not found in main sidebar", { id });
   }
+  dlog(`[tabmove] main-content navigation result ${JSON.stringify({ diagnosticTag, id, navigationResult })}`);
+  try {
+    await Promise.resolve().then(() => init_main_mirror_drawer());
+    if (_model?.active.primary === key) {
+      const generation = currentLifecycleGeneration();
+      onMainMirrorTabActivated(title, {
+        open: false,
+        diagnosticTag,
+        stillSelected: () => isLifecycleCurrent(generation) && _model?.active.primary === key
+      });
+    }
+  } catch {}
 }
 async function captureSecondaryNeighborForMove(liveId) {
   if (getModel()?.drawers.secondary.open !== true)
@@ -17095,6 +20839,7 @@ var init_dispatch = __esm(() => {
   init_reconcile();
   init_layout_model();
   init_layout_repo();
+  init_desktop_widths();
   init_state();
   init_log();
   _queue = Promise.resolve();
@@ -17161,6 +20906,23 @@ function frame() {
       resolve();
   });
 }
+async function stripLayoutStable(capMs = 400) {
+  if (typeof document === "undefined" || typeof document.querySelectorAll !== "function")
+    return;
+  const snapshot = () => Array.from(document.querySelectorAll(".sidebar-ux-tab-list-pin-host, .sidebar-ux-main-tab-mirror-btn")).map((el) => {
+    const r = el.getBoundingClientRect();
+    return `${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)},${Math.round(r.height)}`;
+  }).join(";");
+  const started = Date.now();
+  let last = snapshot();
+  let stableFrames = 0;
+  while (stableFrames < 3 && Date.now() - started < capMs) {
+    await frame();
+    const next = snapshot();
+    stableFrames = next === last ? stableFrames + 1 : 0;
+    last = next;
+  }
+}
 function finishModeReveal() {
   const session = _session;
   if (!session)
@@ -17202,6 +20964,9 @@ function finishModeReveal() {
         syncDrawerTabSettings();
         reconcileChromeLocations();
         await Promise.race([frame().then(frame), session.ended]);
+        if (_session !== session)
+          return;
+        await Promise.race([stripLayoutStable(), session.ended]);
         if (_session !== session)
           return;
         if (revision !== session.revision || session.work.size > 0)
@@ -17309,6 +21074,7 @@ function clearChatMargins() {
   const root = document.documentElement;
   root.style.removeProperty("--sidebar-ux-chat-ml");
   root.style.removeProperty("--sidebar-ux-chat-mr");
+  root.classList.remove(CHAT_REFLOW_CLASS);
   _lastReflowedChat = null;
 }
 function clearWelcomeReflow() {
@@ -17349,7 +21115,7 @@ function applyWelcomeReflow(insets) {
 }
 function injectReflowStyles() {
   injectStyles("sidebar-ux-reflow", `
-    [class*="_chatColumn_"] {
+    html.sidebar-ux-chat-reflow [class*="_chatColumn_"] {
       margin-left: var(--sidebar-ux-chat-ml, 0px) !important;
       margin-right: var(--sidebar-ux-chat-mr, 0px) !important;
       transition: margin 0.35s cubic-bezier(0.4, 0, 0.2, 1) !important;
@@ -17360,13 +21126,13 @@ function injectReflowStyles() {
        load-time layout slide. The attr is set by updateChatReflow's first pass
        for a new chat element and dropped a painted frame later (double rAF),
        so user open/close margins still animate. */
-    [class*="_chatColumn_"][data-canvas-reflow-instant] {
+    html.sidebar-ux-chat-reflow [class*="_chatColumn_"][data-canvas-reflow-instant] {
       transition: none !important;
     }
     /* Top/Bottom: match the 270ms rail bloom (PANEL_OPEN_MS/PANEL_CLOSE_MS) so
        the chat edge settles with the panel instead of lingering. */
-    html.sidebar-ux-location-top [class*="_chatColumn_"],
-    html.sidebar-ux-location-bottom [class*="_chatColumn_"] {
+    html.sidebar-ux-chat-reflow.sidebar-ux-location-top [class*="_chatColumn_"],
+    html.sidebar-ux-chat-reflow.sidebar-ux-location-bottom [class*="_chatColumn_"] {
       transition-duration: 0.27s !important;
     }
     /* Welcome/Landing: same insets, independent setting. The two ID guards are
@@ -17388,7 +21154,7 @@ function injectReflowStyles() {
       transition-duration: 0.27s !important;
     }
     @media (max-width: 600px) {
-      [class*="_chatColumn_"] {
+      html.sidebar-ux-chat-reflow [class*="_chatColumn_"] {
         margin-left: 0 !important;
         margin-right: 0 !important;
         transition: none !important;
@@ -17413,7 +21179,7 @@ function computeContentLaneInsets() {
   const mainStrip = !isHorizontalStrip() && !mainOpen && isMainTabListPinActive() ? TAB_LIST_WIDTH_PX : 0;
   const secOpen = isSecondarySidebarOpen();
   const secDrawerW = secOpen ? parseFloat(document.documentElement.style.getPropertyValue(SECONDARY_WIDTH_VAR)) || 420 : 0;
-  const secStrip = !isHorizontalStrip() && !secOpen && isTaskbarModeEnabled() && getSecondaryTabList() ? TAB_LIST_WIDTH_PX : 0;
+  const secStrip = !isHorizontalStrip() && !secOpen && isTaskbarModeEnabled() && getSecondaryTabList() && hasSecondaryAssignedTabs() ? TAB_LIST_WIDTH_PX : 0;
   const leftMargin = Math.max(mainSide === "left" ? mainStrip : secStrip, mainSide === "left" ? mainOpen ? Math.max(0, mainDrawerW - dock.left) : 0 : secOpen ? Math.max(0, secDrawerW - dock.left) : 0);
   const rightMargin = Math.max(mainSide === "right" ? mainStrip : secStrip, mainSide === "right" ? mainOpen ? Math.max(0, mainDrawerW - dock.right) : 0 : secOpen ? Math.max(0, secDrawerW - dock.right) : 0);
   const mainOnLeft = mainSide === "left";
@@ -17440,6 +21206,8 @@ function scheduleReflow() {
   });
 }
 function updateChatReflow() {
+  if (!isInstanceActive())
+    return;
   if (deferModeRevealReflow(updateChatReflow))
     return;
   if (isMobileViewport()) {
@@ -17450,6 +21218,7 @@ function updateChatReflow() {
   }
   const insets = computeContentLaneInsets();
   if (getSettings().chatReflow) {
+    document.documentElement.classList.add(CHAT_REFLOW_CLASS);
     const chat = getChatColumn();
     const instant = !!chat && chat !== _lastReflowedChat;
     if (instant && chat) {
@@ -17531,7 +21300,7 @@ function startReflowObserver() {
     _onMediaChange2 = null;
   };
 }
-var CONTENT_INSET_L_VAR = "--sidebar-ux-content-inset-l", CONTENT_INSET_R_VAR = "--sidebar-ux-content-inset-r", REFLOW_INSTANT_ATTR = "data-canvas-reflow-instant", WELCOME_REFLOW_CLASS = "sidebar-ux-welcome-reflow", _lastReflowedChat = null, _lastReflowedLanding = null, _reflowRaf = null, _mediaQuery2 = null, _onMediaChange2 = null;
+var CONTENT_INSET_L_VAR = "--sidebar-ux-content-inset-l", CONTENT_INSET_R_VAR = "--sidebar-ux-content-inset-r", REFLOW_INSTANT_ATTR = "data-canvas-reflow-instant", WELCOME_REFLOW_CLASS = "sidebar-ux-welcome-reflow", CHAT_REFLOW_CLASS = "sidebar-ux-chat-reflow", _lastReflowedChat = null, _lastReflowedLanding = null, _reflowRaf = null, _mediaQuery2 = null, _onMediaChange2 = null;
 var init_reflow = __esm(() => {
   init_store();
   init_secondary();
@@ -17544,6 +21313,7 @@ var init_reflow = __esm(() => {
   init_styles();
   init_main_mirror_drawer();
   init_main_tab_pin();
+  init_assignment();
 });
 
 // src/resize/handles.ts
@@ -18060,7 +21830,9 @@ function unsuppressMainDrawer() {
     clearTimeout(_unsuppressTimer);
     _unsuppressTimer = null;
   }
+  const released = _contentWatchReleased;
   stopContentSettleWatch();
+  released?.();
   stopPanelHideObserver();
   clearPanelBodyHide();
   document.documentElement.classList.remove(RESTORE_PENDING_CLASS);
@@ -18217,6 +21989,7 @@ function resolveMainPanelBody() {
   return document.querySelector('[class*="_panelContent_"]');
 }
 function stopContentSettleWatch() {
+  _contentWatchReleased = null;
   if (_contentSettleObserver) {
     _contentSettleObserver.disconnect();
     _contentSettleObserver = null;
@@ -18251,6 +22024,7 @@ function startContentSettleWatch(onSettled) {
     stopContentSettleWatch();
     onSettled(reason);
   };
+  _contentWatchReleased = () => settle("released");
   const root = resolveContentSettleRoot();
   if (!root) {
     _contentFallbackTimer = setTimeout(() => settle("fallback"), RESTORE_CONTENT_FALLBACK_MS);
@@ -18630,7 +22404,7 @@ function stopMainDrawerPersistence() {
   document.getElementById(RESTORE_GUARD_STYLE_ID)?.remove();
   _wrapper = null;
 }
-var UNSUPPRESS_TIMEOUT_MS = 3000, RESTORE_TAB_CLICK_MS = 0, RESTORE_PENDING_CLASS = "sidebar-ux-main-restore-pending", RESTORE_GUARD_STYLE_ID = "sidebar-ux-main-restore-guard", REVEAL_HOLD_CLASS = "sidebar-ux-main-reveal-hold", REVEAL_IN_CLASS = "sidebar-ux-main-reveal-in", REVEAL_IN_MAIN_HOST_CLASS = "sidebar-ux-main-reveal-in-host", REVEAL_IN_MS = 180, _revealHolds = 0, _revealInTimer = null, SECONDARY_PLACEMENT_HOLD_CLASS = "sidebar-ux-secondary-placement-hold", SECONDARY_REVEAL_IN_CLASS = "sidebar-ux-secondary-reveal-in", _secondaryPlacementHolds = 0, _secondaryRevealTimer = null, RESTORE_HOST_STABLE_POLLS = 2, RESTORE_CONTENT_QUIET_MS = 40, RESTORE_CONTENT_FALLBACK_MS = 50, _wrapper = null, _classObserver = null, _stopped = true, _unsuppressTimer = null, _panelHideObserver = null, _panelHideRaf = null, _contentSettleObserver = null, _contentQuietTimer = null, _contentFallbackTimer = null, PANEL_BODY_HIDE_SELECTOR, RESTORE_TAB_POLL_MAX = 50, RESTORE_TAB_POLL_MS = 16;
+var UNSUPPRESS_TIMEOUT_MS = 3000, RESTORE_TAB_CLICK_MS = 0, RESTORE_PENDING_CLASS = "sidebar-ux-main-restore-pending", RESTORE_GUARD_STYLE_ID = "sidebar-ux-main-restore-guard", REVEAL_HOLD_CLASS = "sidebar-ux-main-reveal-hold", REVEAL_IN_CLASS = "sidebar-ux-main-reveal-in", REVEAL_IN_MAIN_HOST_CLASS = "sidebar-ux-main-reveal-in-host", REVEAL_IN_MS = 180, _revealHolds = 0, _revealInTimer = null, SECONDARY_PLACEMENT_HOLD_CLASS = "sidebar-ux-secondary-placement-hold", SECONDARY_REVEAL_IN_CLASS = "sidebar-ux-secondary-reveal-in", _secondaryPlacementHolds = 0, _secondaryRevealTimer = null, RESTORE_HOST_STABLE_POLLS = 2, RESTORE_CONTENT_QUIET_MS = 40, RESTORE_CONTENT_FALLBACK_MS = 50, _wrapper = null, _classObserver = null, _stopped = true, _unsuppressTimer = null, _panelHideObserver = null, _panelHideRaf = null, _contentSettleObserver = null, _contentQuietTimer = null, _contentFallbackTimer = null, PANEL_BODY_HIDE_SELECTOR, _contentWatchReleased = null, RESTORE_TAB_POLL_MAX = 50, RESTORE_TAB_POLL_MS = 16;
 var init_main_persist = __esm(() => {
   init_log();
   init_handles();
@@ -18649,6 +22423,7 @@ function syncCssVarToDrawerWidth() {
     if (isFinite(current) && _desktopCssVarValue === null) {
       _desktopCssVarValue = current;
     }
+    setPhoneWidthActive("secondary", true);
     const drawer = getSecondaryDrawer();
     const measured = drawer?.offsetWidth ?? 0;
     if (measured > 0) {
@@ -18658,7 +22433,12 @@ function syncCssVarToDrawerWidth() {
       el.style.setProperty(SECONDARY_WIDTH_VAR, `${Math.round(window.innerWidth / uiScale)}px`);
     }
   } else {
-    if (_desktopCssVarValue !== null) {
+    const modelWidth = getModelDrawerWidth("secondary");
+    setPhoneWidthActive("secondary", false);
+    if (modelWidth != null) {
+      el.style.setProperty(SECONDARY_WIDTH_VAR, `${modelWidth}px`);
+      _desktopCssVarValue = null;
+    } else if (_desktopCssVarValue !== null) {
       el.style.setProperty(SECONDARY_WIDTH_VAR, `${_desktopCssVarValue}px`);
       _desktopCssVarValue = null;
     } else {
@@ -18765,6 +22545,8 @@ function startMobileExclusion(onViewportChange) {
     syncHostMainDrawerToMobileWidth();
   }
   _onMediaChange3 = (e) => {
+    if (!e.matches)
+      _updateDrawerWidth();
     onViewportChange?.(e.matches);
     Promise.resolve().then(() => (init_main_mirror_drawer(), {})).then((m) => syncMainMirrorToViewport()).catch(() => {});
     if (e.matches) {
@@ -18853,6 +22635,7 @@ var init_mobile_exclusion = __esm(() => {
   init_main_persist();
   init_secondary();
   init_animation();
+  init_desktop_widths();
 });
 
 // src/tabs/activation-handoff.ts
@@ -18974,12 +22757,16 @@ async function ensureBuiltInTabActiveInMain(tabId, h = {}) {
     return;
   }
   _dlog(`[canvas-debug] ENSURE_ACTIVE_CLICK tab=${tabId}`);
-  btn.click();
+  if (btn.getAttribute?.("aria-hidden") === "true") {
+    await Promise.resolve().then(() => init_host_navigation());
+    navigateHostTab(tabId, btn);
+  } else
+    btn.click();
   await new Promise((r) => requestAnimationFrame(() => r()));
   const root = _getRoot(tabId);
   _dlog(`[canvas-debug] ENSURE_ACTIVE_DONE tab=${tabId} rootAfter=${root?.tagName ?? "null"}`);
   if (!root) {
-    _dlog(`[tabmove] ensure-active: post-click root still null for "${tabId}"; ` + `move will fall through to host lazy-mount`);
+    _dlog(`[tabmove] ensure-active: post-click root still null for "${tabId}"; move will fall through to host lazy-mount`);
   }
 }
 var _tabAssignments;
@@ -19602,7 +23389,7 @@ function whenPanelParkingReady(side, apply) {
 function applyNoActiveParking(side) {
   if (!_active4 || !isOsModeEnabled())
     return;
-  if (getDisplayedLiveId(side))
+  if (getDisplayedLiveId(side) || getModel()?.folderBrowser?.[side])
     return;
   if (side === "primary")
     setCanvasMainNoActive(true);
@@ -19622,6 +23409,16 @@ function ensureChromeForSide(side) {
     return;
   ensureHeaderObserved(surface.header);
   const displayed = getDisplayedLiveId(side);
+  const browsing = !!getModel()?.folderBrowser?.[side];
+  if (browsing) {
+    if (side === "primary")
+      setCanvasMainNoActive(false);
+    setHeaderHidden(surface.closeBtn, false);
+    const min = surface.actions.querySelector(`button[${MINIMIZE_ATTR}]`);
+    if (min)
+      setHeaderHidden(min, true);
+    return;
+  }
   if (displayed) {
     if (side === "primary")
       setCanvasMainNoActive(false);
@@ -19709,6 +23506,8 @@ function mountPanelChrome() {
     return;
   _active4 = true;
   setPanelHeaderCloseHandler((side) => {
+    if (getModel()?.folderBrowser?.[side])
+      return false;
     if (!isOsModeEnabled())
       return false;
     const liveId = getDisplayedLiveId(side);
@@ -20381,6 +24180,7 @@ function snapshotLayout() {
   const drawerTabs = getDrawerTabs();
   return {
     version: CANVAS_VERSION,
+    ...snapshotOwnedModelLayout(),
     primary: {
       open: readPrimaryOpen(),
       width: readPrimaryWidth(),
@@ -20409,6 +24209,7 @@ function seedDualLayoutFromLive() {
   const primaryWidth = live.primary?.width > 0 ? live.primary.width : 420;
   const seed = {
     version: live.version,
+    ...live.organization ? { organization: live.organization, folderBrowser: live.folderBrowser, rememberedLeaf: live.rememberedLeaf, closeHidden: live.closeHidden, leafState: live.leafState, nativeOrganizationBaseline: live.nativeOrganizationBaseline, nativeOrganizationProjection: live.nativeOrganizationProjection, nativeAddresses: live.nativeAddresses } : {},
     primary: {
       open: live.primary?.open ?? false,
       width: primaryWidth,
@@ -20443,6 +24244,7 @@ function buildPersistedLayout() {
   const tabsLive = s.secondSidebarEnabled;
   return {
     version: live.version,
+    ...live.organization ? { organization: live.organization, folderBrowser: live.folderBrowser, rememberedLeaf: live.rememberedLeaf, closeHidden: live.closeHidden, leafState: live.leafState, nativeOrganizationBaseline: live.nativeOrganizationBaseline, nativeOrganizationProjection: live.nativeOrganizationProjection, nativeAddresses: live.nativeAddresses } : {},
     primary: {
       open: s.persistDrawerOpenState ? live.primary.open : base.primary.open ?? false,
       width: s.persistDrawerWidth ? live.primary.width : base.primary.width ?? 420,
@@ -20489,6 +24291,18 @@ function disarmSettingsRepo() {
     reject(new Error("settings repo disarmed"));
   }
 }
+function changedSettingKeys(baseline, settings) {
+  if (!baseline || !settings || typeof settings !== "object")
+    return null;
+  const next = settings;
+  const keys = new Set([...Object.keys(baseline), ...Object.keys(next)]);
+  const changed = [];
+  for (const key of keys) {
+    if (JSON.stringify(baseline[key]) !== JSON.stringify(next[key]))
+      changed.push(key);
+  }
+  return changed;
+}
 function loadSettingsFromDisk() {
   const ctx = _ctx2;
   if (!ctx)
@@ -20512,6 +24326,8 @@ function loadSettingsFromDisk() {
         const result = payload && typeof payload === "object" && "result" in payload ? payload.result : null;
         if (result && typeof result === "object" && (result.status === "ok" || result.status === "empty" || result.status === "error")) {
           bootStep(`settings-load-resolved`, `attempt ${attempts} after ${Date.now() - startedAt}ms (${result.status})`);
+          const loaded = result.status === "ok" ? result.data?.settings : null;
+          _baseline = loaded && typeof loaded === "object" ? { ...loaded } : null;
           resolve(result);
         } else {
           resolve({ status: "error", reason: "malformed response" });
@@ -20550,6 +24366,10 @@ function saveSettingsToDisk(settings) {
     return Promise.resolve({ status: "error", reason: "no backend" });
   if (!_armed2)
     return Promise.resolve({ status: "error", reason: "not armed" });
+  const changedKeys = changedSettingKeys(_baseline, settings);
+  if (changedKeys && changedKeys.length === 0)
+    return Promise.resolve({ status: "ok", data: undefined });
+  const sent = settings && typeof settings === "object" ? { ...settings } : null;
   const id = ++_saveCounter2;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
@@ -20558,8 +24378,21 @@ function saveSettingsToDisk(settings) {
         resolve({ status: "error", reason: "save timed out" });
       }
     }, 5000);
-    _pendingSaves2.set(id, { resolve, reject, timer });
-    ctx.sendToBackend({ type: "SAVE_SETTINGS", settings: { version: 2, settings }, saveId: id });
+    _pendingSaves2.set(id, {
+      resolve: (r) => {
+        if (r.status === "ok" && sent)
+          _baseline = sent;
+        resolve(r);
+      },
+      reject,
+      timer
+    });
+    ctx.sendToBackend({
+      type: "SAVE_SETTINGS",
+      settings: { version: 2, settings },
+      saveId: id,
+      ...changedKeys ? { changedKeys } : {}
+    });
   });
 }
 function __resolveSettingsSave(saveId, result) {
@@ -20584,10 +24417,11 @@ function bindSettingsSaveResultBridge() {
     }
   });
 }
-var _ctx2 = null, _armed2 = false, _saveCounter2 = 0, _pendingSaves2;
+var _ctx2 = null, _armed2 = false, _saveCounter2, _baseline = null, _pendingSaves2;
 var init_settings_repo = __esm(() => {
   init_boot_diag();
   init_layout_repo();
+  _saveCounter2 = Math.floor(Math.random() * 1e9);
   _pendingSaves2 = new Map;
 });
 
@@ -20683,8 +24517,10 @@ function isSettingsHydrated() {
 }
 function hydrateSettings(raw) {
   const merged = mergeCanvasSettings(raw ?? null);
+  _mobileLocationOverride = false;
   if (_mobileViewportActive && isTaskbarModeEnabled(merged) && merged.drawerLocation === "sides") {
     merged.drawerLocation = merged.lastHorizontalDrawerLocation;
+    _mobileLocationOverride = true;
   }
   _settings = normalizeCanvasSettings(merged);
   _hydrated = true;
@@ -20693,7 +24529,7 @@ function setMobileViewportActive(active) {
   _mobileViewportActive = active;
   if (!active || !_hydrated || !isTaskbarModeEnabled() || _settings.drawerLocation !== "sides")
     return;
-  setSettings({ drawerLocation: _settings.lastHorizontalDrawerLocation });
+  setSettings({});
 }
 function setSettings(patch) {
   const prev = _settings;
@@ -20742,11 +24578,14 @@ function setSettings(patch) {
     next.osChromePrefs = { ...prefs };
   }
   let normalized = normalizeCanvasSettings(next);
+  if (patch.drawerLocation !== undefined)
+    _mobileLocationOverride = false;
   if (_mobileViewportActive && isTaskbarModeEnabled(normalized) && normalized.drawerLocation === "sides") {
     normalized = normalizeCanvasSettings({
       ...normalized,
       drawerLocation: normalized.lastHorizontalDrawerLocation
     });
+    _mobileLocationOverride = true;
   }
   beginModeReveal(prev, normalized);
   _settings = normalized;
@@ -20783,7 +24622,7 @@ function fireSettingsSave() {
   logPersistSave("persistSettings:debounce", { settings: _settings }, {
     loadInProgress: isLoadInProgress()
   });
-  saveSettingsToDisk(_settings).then((r) => {
+  saveSettingsToDisk(getPersistableSettings()).then((r) => {
     if (r.status === "error") {
       console.warn("[canvas] saveSettingsToDisk failed:", r.reason);
       scheduleSettingsRetry();
@@ -20856,7 +24695,10 @@ function cancelSettingsSave() {
   _settingsDirty = false;
   _settingsRetryCount = 0;
 }
-var _settings, _lastLoadedLayout = null, _saveSettingsTimer = null, _hydrated = false, _mobileViewportActive = false, _settingsDirty = false, _settingsRetryTimer = null, _settingsRetryCount = 0, _maxSettingsSaveRetries = 2, SETTINGS_RETRY_MS = 1000, _singleLayout = null, _dualLayout = null, _osSingleLayout = null, _osDualLayout = null, _panelRefresh = null;
+function getPersistableSettings() {
+  return _mobileLocationOverride ? { ..._settings, drawerLocation: "sides" } : _settings;
+}
+var _settings, _lastLoadedLayout = null, _saveSettingsTimer = null, _hydrated = false, _mobileViewportActive = false, _mobileLocationOverride = false, _settingsDirty = false, _settingsRetryTimer = null, _settingsRetryCount = 0, _maxSettingsSaveRetries = 2, SETTINGS_RETRY_MS = 1000, _singleLayout = null, _dualLayout = null, _osSingleLayout = null, _osDualLayout = null, _panelRefresh = null;
 var init_state = __esm(() => {
   init_types();
   init_log();
@@ -20962,6 +24804,110 @@ var init_fiber_scan = __esm(() => {
   init_fiber();
 });
 
+// src/chat/host-center-sync.ts
+function createHostCenterSync(deps) {
+  const now = deps.now ?? (() => Date.now());
+  const defer = deps.defer ?? ((fn) => queueMicrotask(fn));
+  let pendingEcho = null;
+  let fromHost = false;
+  const writeHost = (value) => {
+    if (deps.readHost() === value)
+      return;
+    pendingEcho = { value, expiresAt: now() + ECHO_MS };
+    deps.writeHost(value);
+  };
+  const setFromHost = (patch) => {
+    fromHost = true;
+    try {
+      deps.setSettings(patch);
+    } finally {
+      fromHost = false;
+    }
+  };
+  const onHostChange = (value) => {
+    if (pendingEcho && pendingEcho.value === value && now() <= pendingEcho.expiresAt) {
+      pendingEcho = null;
+      return;
+    }
+    pendingEcho = null;
+    const s = deps.getSettings();
+    if (!value) {
+      const prior = !!s.chatReflow;
+      setFromHost({
+        chatReflowBeforeHostCenterOff: prior,
+        hostCenterChatBeforeReflow: null,
+        ...prior ? { chatReflow: false } : {}
+      });
+      return;
+    }
+    const restore = s.chatReflowBeforeHostCenterOff;
+    if (typeof restore !== "boolean")
+      return;
+    if (restore && !s.chatReflow) {
+      setFromHost({ chatReflowBeforeHostCenterOff: null, hostCenterChatBeforeReflow: true, chatReflow: true });
+    } else {
+      setFromHost({ chatReflowBeforeHostCenterOff: null });
+    }
+  };
+  return {
+    start() {
+      const stop = deps.subscribeHost(onHostChange);
+      const reconcileAtBoot = (host) => {
+        const s = deps.getSettings();
+        if (s.chatReflow) {
+          if (typeof s.hostCenterChatBeforeReflow !== "boolean") {
+            deps.setSettings({ hostCenterChatBeforeReflow: host });
+            writeHost(true);
+          } else if (!host) {
+            if (s.hostCenterChatBeforeReflow === false) {
+              writeHost(true);
+            } else {
+              setFromHost({ chatReflowBeforeHostCenterOff: true, hostCenterChatBeforeReflow: null, chatReflow: false });
+            }
+          }
+        } else if (host && typeof s.chatReflowBeforeHostCenterOff === "boolean") {
+          onHostChange(true);
+        }
+      };
+      const host = deps.readHost();
+      if (host !== null) {
+        reconcileAtBoot(host);
+        return stop;
+      }
+      const cancelReady = deps.whenHostReady?.(reconcileAtBoot) ?? (() => {});
+      return () => {
+        cancelReady();
+        stop();
+      };
+    },
+    onCanvasChange(prev, next) {
+      if (fromHost || prev === next)
+        return;
+      defer(() => {
+        const s = deps.getSettings();
+        if (s.chatReflow !== next)
+          return;
+        if (next) {
+          const prior = deps.readHost();
+          deps.setSettings({ hostCenterChatBeforeReflow: prior ?? false, chatReflowBeforeHostCenterOff: null });
+          writeHost(true);
+        } else {
+          const prior = s.hostCenterChatBeforeReflow;
+          deps.setSettings({ hostCenterChatBeforeReflow: null, chatReflowBeforeHostCenterOff: null });
+          if (typeof prior === "boolean")
+            writeHost(prior);
+        }
+      });
+    },
+    revertHostForTeardown() {
+      const s = deps.getSettings();
+      if (s.chatReflow && typeof s.hostCenterChatBeforeReflow === "boolean")
+        writeHost(s.hostCenterChatBeforeReflow);
+    }
+  };
+}
+var ECHO_MS = 1500;
+
 // src/slash/registry.ts
 class CommandRegistry {
   commands = new Map;
@@ -21028,11 +24974,23 @@ var init_intent = __esm(() => {
 });
 
 // src/slash/positioning.ts
+function composerTop(anchor) {
+  const own = anchor.getBoundingClientRect().top;
+  const row = anchor.closest?.('[class*="_inputRow_"]');
+  const composer = row?.parentElement;
+  if (!composer)
+    return own;
+  const r = composer.getBoundingClientRect();
+  if (r.top > own || own - r.top > 240)
+    return own;
+  return r.top;
+}
 function position(el, anchor) {
   const rect = anchor.getBoundingClientRect();
-  const spaceAbove = rect.top;
+  const aboveEdge = composerTop(anchor);
+  const spaceAbove = aboveEdge;
   const elHeight = el.offsetHeight;
-  const top = spaceAbove > elHeight + VIEWPORT_MARGIN ? rect.top - elHeight - 4 : rect.bottom + 4;
+  const top = spaceAbove > elHeight + VIEWPORT_MARGIN ? aboveEdge - elHeight - 4 : rect.bottom + 4;
   el.style.top = `${top}px`;
   const elWidth = el.offsetWidth;
   const maxLeft = window.innerWidth - elWidth - VIEWPORT_MARGIN;
@@ -21489,7 +25447,12 @@ function injectSuggestStyles() {
     #${SUGGEST_ID} {
       position: fixed;
       z-index: 10005; /* above Lumiverse modals (10001-10003) and toast (10004) */
-      background: var(--lumiverse-bg-elevated);
+      /* Theme surfaces are translucent (e.g. hsla(..., 0.9)); stack them over
+         an opaque base so chat text never shows through the entries. */
+      background:
+        linear-gradient(var(--lumiverse-bg-elevated), var(--lumiverse-bg-elevated)),
+        linear-gradient(var(--lumiverse-bg-deep, transparent), var(--lumiverse-bg-deep, transparent)),
+        Canvas;
       border: 1px solid var(--lumiverse-border);
       border-radius: var(--lumiverse-radius-md);
       padding: 6px;
@@ -21797,7 +25760,11 @@ function installIntercept(_ctx, callbacks) {
     const target = e.target;
     if (!target)
       return;
-    if (!target.closest(SELECTOR_SEND_BTN))
+    const sendBtn = target.closest(SELECTOR_SEND_BTN);
+    if (!sendBtn)
+      return;
+    const pointer = typeof PointerEvent !== "undefined" && e instanceof PointerEvent ? e : null;
+    if (pointer && pointer.pointerType !== "touch" && pointer.pointerType !== "pen")
       return;
     const ta = document.querySelector(SELECTOR_TEXTAREA);
     if (!ta)
@@ -21822,12 +25789,34 @@ function installIntercept(_ctx, callbacks) {
     e.preventDefault();
     e.stopPropagation();
     e.stopImmediatePropagation();
+    if (pointer) {
+      try {
+        sendBtn.dispatchEvent(new PointerEvent("pointercancel", {
+          bubbles: true,
+          cancelable: false,
+          pointerId: pointer.pointerId,
+          pointerType: pointer.pointerType
+        }));
+      } catch {}
+      const swallowClick = (ev) => {
+        const t = ev.target;
+        if (!t?.closest(SELECTOR_SEND_BTN))
+          return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        ev.stopImmediatePropagation();
+        document.removeEventListener("click", swallowClick, true);
+      };
+      document.addEventListener("click", swallowClick, true);
+      setTimeout(() => document.removeEventListener("click", swallowClick, true), 800);
+    }
     setSkipNextTextChange();
     setControlledValue(ta, "");
     hideSuggest();
     callbacks.onParsed(parsed, ta);
   };
   document.addEventListener("touchend", touchHandler, true);
+  document.addEventListener("pointerup", touchHandler, true);
   const inputHandler = (e) => {
     const target = e.target;
     if (!target || target.tagName !== "TEXTAREA")
@@ -21848,6 +25837,7 @@ function installIntercept(_ctx, callbacks) {
     document.removeEventListener("keydown", keydownHandler, true);
     document.removeEventListener("click", clickHandler, true);
     document.removeEventListener("touchend", touchHandler, true);
+    document.removeEventListener("pointerup", touchHandler, true);
     document.removeEventListener("input", inputHandler, true);
     document.removeEventListener("compositionstart", compositionStartHandler, true);
     document.removeEventListener("compositionend", compositionEndHandler, true);
@@ -22138,7 +26128,7 @@ async function selectByVisualIndices(indices) {
   }
   return { matched: matchedIndices.size, unreadable, missingIndices };
 }
-var SELECTOR_SELECT_TOGGLE = 'button[class*="toolbarBtn"]', SELECTOR_MESSAGE_ROW = '[data-component="BubbleMessage"]', SELECT_MODE_ATTR = "data-select-mode";
+var SELECTOR_SELECT_TOGGLE = 'button[class*="toolbarBtn"]', SELECTOR_MESSAGE_ROW = '[data-component="BubbleMessage"], [data-component="MinimalMessage"]', SELECT_MODE_ATTR = "data-select-mode";
 var init_selection = __esm(() => {
   init_extract();
   init_log();
@@ -22195,7 +26185,7 @@ function makeSelectCommands() {
 }
 async function handleAll(ctx) {
   const indices = new Set;
-  const rows = document.querySelectorAll(SELECTOR_MESSAGE_ROW2);
+  const rows = document.querySelectorAll(SELECTOR_MESSAGE_ROW);
   for (const row of Array.from(rows)) {
     const idx = readIndexInChat(row);
     if (idx !== null)
@@ -22242,7 +26232,7 @@ function toastResult(ctx, result, fallback) {
     ctx.toast("success", fallback ?? `Selected ${matched} messages`);
   }
 }
-var SELECTOR_MESSAGE_ROW2 = '[data-component="BubbleMessage"]', SELECT_ARG_KEYWORDS;
+var SELECT_ARG_KEYWORDS;
 var init_select = __esm(() => {
   init_extract();
   init_selection();
@@ -22326,9 +26316,6 @@ function makeNewChatCommand() {
         return;
       }
       newChatButton.click();
-      await new Promise((resolve) => requestAnimationFrame(resolve));
-      await new Promise((resolve) => requestAnimationFrame(resolve));
-      ctx.toast("success", "New chat started");
     }
   };
 }
@@ -23117,6 +27104,19 @@ function mountUnhideVanillaTabs() {
   _unhideVanillaTabsTeardown = teardown;
   return teardown;
 }
+function hostCenterSync() {
+  _hostCenterSync ??= createHostCenterSync({
+    readHost: readHostCenterChatWithSidebar,
+    writeHost: (v) => {
+      writeHostCenterChatWithSidebar(v);
+    },
+    subscribeHost: subscribeHostCenterChatWithSidebar,
+    whenHostReady: whenHostCenterChatReady,
+    getSettings,
+    setSettings: (patch) => setSettings(patch)
+  });
+  return _hostCenterSync;
+}
 function makeLayoutFacetFeature(id) {
   return {
     id,
@@ -23196,7 +27196,7 @@ var SHADOW_DISABLE_DESKTOP_ID = "sidebar-ux-shadow-disable-desktop", SHADOW_DISA
       box-shadow: none !important;
     }
   }
-`, _unhideVanillaTabsTeardown = null, unhideVanillaTabsFeature, debugFeature, _chatReflowTeardown = null, chatReflowFeature, welcomeReflowFeature, secondSidebarFeature, resizeSidebarsFeature, drawerSyncFeature, shadowsDesktopFeature, shadowsMobileFeature, persistDrawerOpenStateFeature, persistDrawerWidthFeature, _slashImpl, slashFeature, drawerLocationFeature, horizontalSplitFeature, tabPositionFeature, taskbarModeFeature, hideDrawerOpenCloseButtonsFeature, dragAndDropDrawerTabsFeature, osModeFeature, coreTabsHiddenFeature, optionsButtonLocationFeature, startButtonLocationFeature, startButtonAlwaysOnScreenEdgeFeature, startButtonAtStripTopFeature, osWindowControlsFeature, FEATURES;
+`, _unhideVanillaTabsTeardown = null, unhideVanillaTabsFeature, debugFeature, _chatReflowTeardown = null, _hostCenterSync = null, chatReflowFeature, welcomeReflowFeature, secondSidebarFeature, resizeSidebarsFeature, drawerSyncFeature, shadowsDesktopFeature, shadowsMobileFeature, persistDrawerOpenStateFeature, persistDrawerWidthFeature, _slashImpl, slashFeature, drawerLocationFeature, horizontalSplitFeature, tabPositionFeature, taskbarModeFeature, hideDrawerOpenCloseButtonsFeature, dragAndDropDrawerTabsFeature, osModeFeature, coreTabsHiddenFeature, optionsButtonLocationFeature, startButtonLocationFeature, startButtonAlwaysOnScreenEdgeFeature, startButtonAtStripTopFeature, osWindowControlsFeature, FEATURES;
 var init_registry = __esm(() => {
   init_state();
   init_tab_list_dnd();
@@ -23209,6 +27209,7 @@ var init_registry = __esm(() => {
   init_animation();
   init_fiber_scan();
   init_reflow();
+  init_host_settings();
   init_cleanup();
   init_secondary();
   init_handles();
@@ -23256,7 +27257,15 @@ var init_registry = __esm(() => {
   };
   chatReflowFeature = {
     id: "chatReflow",
+    unconditional: true,
     mount() {
+      const sync = hostCenterSync();
+      const stopSync = sync.start();
+      registerCleanup(() => {
+        stopSync();
+        sync.revertHostForTeardown();
+        _hostCenterSync = null;
+      });
       if (!getSettings().chatReflow)
         return;
       if (_chatReflowTeardown)
@@ -23267,6 +27276,7 @@ var init_registry = __esm(() => {
     apply(prev, next) {
       if (prev.chatReflow === next.chatReflow)
         return;
+      hostCenterSync().onCanvasChange(!!prev.chatReflow, !!next.chatReflow);
       if (next.chatReflow) {
         injectReflowStyles();
         updateChatReflow();
@@ -23908,7 +27918,7 @@ function buildSettingRow(args) {
     }
   };
 }
-function buildSegmentedControl(options, value, onChange) {
+function buildSegmentedControl(options, value, onChange, opts = {}) {
   const root = document.createElement("div");
   root.className = "sidebar-ux-panel-segmented";
   root.setAttribute("role", "radiogroup");
@@ -23927,9 +27937,12 @@ function buildSegmentedControl(options, value, onChange) {
       btn.tabIndex = active ? 0 : -1;
     }
   };
-  const select = (next) => {
-    if (next === current)
+  const select = (next, fromClick = false) => {
+    if (next === current) {
+      if (fromClick && opts.reselect)
+        onChange(next);
       return;
+    }
     current = next;
     render();
     onChange(next);
@@ -23952,7 +27965,7 @@ function buildSegmentedControl(options, value, onChange) {
     btn.addEventListener("click", () => {
       if (btn.disabled)
         return;
-      select(opt.value);
+      select(opt.value, true);
     });
     btn.addEventListener("keydown", (ev) => {
       const forward = ev.key === "ArrowRight" || ev.key === "ArrowDown";
@@ -24627,7 +28640,9 @@ function buildSettingsPanelDOM() {
   const selectMode = (mode) => {
     const seq = ++selectModeSeq;
     (async () => {
-      if (mode === effectiveMode()) {
+      const prefs = getSettings().sidesChromePrefs;
+      const taskbarForSides = mode === "taskbar" && isHorizontalStrip() && !(prefs?.taskbarMode && prefs?.moveControlsToOuterEdge);
+      if (mode === effectiveMode() && !taskbarForSides) {
         if (mode !== "vanilla")
           return;
         if (!getSettings().taskbarMode)
@@ -24667,7 +28682,12 @@ function buildSettingsPanelDOM() {
       if (mode === "taskbar") {
         if (wasOs)
           setOsConfigureWillRestore(willRestore);
-        setSettings({ osMode: false, taskbarMode: true, moveControlsToOuterEdge: true });
+        setSettings({
+          osMode: false,
+          taskbarMode: true,
+          moveControlsToOuterEdge: true,
+          ...isHorizontalStrip() ? { sidesChromePrefs: { taskbarMode: true, moveControlsToOuterEdge: true } } : {}
+        });
         return;
       }
       if (wasOs)
@@ -24700,7 +28720,7 @@ function buildSettingsPanelDOM() {
     { value: "sides", label: "Sides" },
     { value: "top", label: "Top" },
     { value: "bottom", label: "Bottom" }
-  ], getSettings().drawerLocation, (v) => setSettings({ drawerLocation: v }));
+  ], getSettings().drawerLocation, (v) => setSettings({ drawerLocation: v }), { reselect: true });
   drawerLocation.root.setAttribute("aria-label", "Drawer layout");
   const drawerLocationRow = appendRow(drawers.group, buildSettingRow({
     label: "Drawer layout",
@@ -24776,7 +28796,7 @@ function buildSettingsPanelDOM() {
     { value: "left", label: "Left drawer", suffix: " drawer" },
     { value: "right", label: "Right drawer", suffix: " drawer" },
     { value: "both", label: "Both" }
-  ], displayChromeSide(getSettings().optionsButtonLocation, safeMainSide()), (v) => setSettings({ optionsButtonLocation: v }));
+  ], displayChromeSide(getSettings().optionsButtonLocation, safeMainSide()), (v) => setSettings({ optionsButtonLocation: v }), { reselect: true });
   optionsLocation.root.setAttribute("aria-label", "Options button location");
   optionsLocation.setDisabled(!isSettingsHydrated());
   const optionsLocationRow = appendRow(drawers.group, buildSettingRow({
@@ -24789,7 +28809,7 @@ function buildSettingsPanelDOM() {
     { value: "left", label: "Left drawer", suffix: " drawer" },
     { value: "right", label: "Right drawer", suffix: " drawer" },
     { value: "both", label: "Both" }
-  ], displayChromeSide(getSettings().startButtonLocation, safeMainSide()), (v) => setSettings({ startButtonLocation: v }));
+  ], displayChromeSide(getSettings().startButtonLocation, safeMainSide()), (v) => setSettings({ startButtonLocation: v }), { reselect: true });
   startLocation.root.setAttribute("aria-label", "Start button location");
   const startLocationRow = appendRow(drawers.group, buildSettingRow({
     label: "Start button location",
@@ -24841,7 +28861,7 @@ function buildSettingsPanelDOM() {
   const layout = section("Layout");
   const chat = makeToggle(() => getSettings().chatReflow, (v) => setSettings({ chatReflow: v }));
   appendRow(layout.group, buildSettingRow({
-    label: "Center the chat in the visible area",
+    label: "Smoother chat centering",
     hint: CHAT_REFLOW_HINT,
     control: chat.btn
   }));
@@ -25046,7 +29066,7 @@ function applySettings(prev, next) {
     }
   }
 }
-var selectModeSeq = 0, MODE_TILES_HINT = "Choose how much drawer UI Canvas adds. Vanilla keeps the stock Lumiverse drawers. Taskbar pins the tab strips to the screen edge, so tabs stay reachable even while the drawers are closed. OS mode gives every drawer a Start menu that lists every tab, plus minimize/close window controls.", DRAWER_LAYOUT_HINT = "Which screen edge the drawer tab strips sit on. Sides keeps a strip next to each drawer. Top or Bottom moves them into a single full-width strip and turns Taskbar mode on. On mobile, OS and Taskbar use the last Top/Bottom choice. Vanilla keeps its normal drawer handles and in-drawer tabs.", MAIN_SIDE_HINT = "Which side of the screen the main drawer opens from. It stays in sync with Lumiverse's own Display → Drawer side setting and with Configure Tabs → Swap drawer locations, so all three always agree.", MAIN_SIDE_SWAP_HINT = "Swapping drawer sides…", DRAWER_MODE_HINT = "Single shows one drawer, on one side of the screen. Dual adds a second drawer on the opposite side, with its own separate tabs. Each mode keeps its own saved layout, so switching back and forth restores what you had.", DRAWER_MODE_MOBILE_TASKBAR_HINT = "On phone-width screens, OS and Taskbar use only the main drawer. Choose Vanilla or a wider screen to use the second drawer.", MIRROR_COMPACT_HINT = "Matches the second drawer's open/close handle to the main drawer's size and vertical position, so the two line up. When off, the second drawer keeps its own handle size and position.", MIRROR_COMPACT_LOCK_HINT = "Only available in Dual mode. Switch Drawer mode to Dual to turn this on.", MOVE_CONTROLS_HINT = "Moves the tab strip from the drawer panel out to the screen edge, so tabs stay visible even while the drawer is closed. Taskbar mode and Top/Bottom layouts switch this on automatically.", LOCATION_LOCK_HINT = "Locked while Drawer layout is Top or Bottom: the full-width strip already sits on the screen edge, so there is nothing to move.", OS_MODE_TASKBAR_LOCK_HINT = "Locked while OS mode is on, because its window controls need the pinned strips. Turn OS mode off to change this.", OPTIONS_LOCATION_HINT = "Which drawer shows the Settings gear button. Left and Right mean that side of the screen; if no drawer is open there, the gear stays on the main drawer instead. Both puts a gear in each drawer.", START_LOCATION_HINT = "Which drawer shows the Start button. The Start menu still lists every tab from both drawers, wherever the button lives.", START_LOCATION_LOCK_HINT = "Only used in OS mode. Turn OS mode on to choose where the Start button appears.", START_EDGE_HINT = "Top/Bottom layout only: keeps the Start button at the outer end of the strip, right on the screen edge. When off, Start sits next to the tab buttons instead.", START_EDGE_INERT_HINT = "Only applies to the Top/Bottom layout — the side strips have no outer end to anchor to.", START_STRIP_TOP_HINT = "Sides layout only: lifts the Start button to the top of the vertical tab strip, above the tabs. The Settings gear button stays at the bottom. When off, Start sits in the bottom dock.", START_STRIP_TOP_INERT_HINT = 'Only applies to the Sides layout — the full-width strip has no separate top slot (use "Start button always on screen edge" there).', HIDE_BUTTONS_HINT = "Hides the small handle that opens and closes the drawer. Only available in Taskbar mode.", HIDE_BUTTONS_INERT_HINT = "Has no effect in the Top/Bottom layout: the full-width strip has no open/close handles, so they are always hidden there.", OS_WINDOW_CONTROLS_HINT = "On: every window header shows a minimize (–) and a close (X) button. Off: a single X button that minimizes, matching standard Lumiverse behavior. Either way you can close a window from its tab button’s right-click menu (long-press on touch).", OS_WINDOW_CONTROLS_LOCK_HINT = "Only used in OS mode. Turn OS mode on to change this.", CORE_TABS_HIDDEN_HINT = "Lets you hide built-in tabs (Profile, Reasoning, Loom, and so on) from Configure Tabs. OS mode turns it on automatically, because closing a built-in tab there only hides it — bring it back any time from the Start menu.", CORE_TABS_HIDDEN_OS_LOCK_HINT = "OS mode requires this on. Turn OS mode off to change it.", SHADOWS_DESKTOP_HINT = "Draws a soft shadow along the inner edge of open drawers on desktop-sized screens (wider than 600px), so they stand out from the page behind them.", SHADOWS_MOBILE_HINT = "Draws a soft shadow along the inner edge of open drawers on phone-sized screens (600px or narrower), so they stand out from the page behind them.", CHAT_REFLOW_HINT = "Nudges the chat column over by the width of any open drawer, so the conversation stays centered and no drawer covers it.", WELCOME_REFLOW_HINT = "Nudges the landing page over by the width of any open drawer, so your recent chats stay centered and no drawer covers them.", SLASH_HINT = "When on, typing / in the chat input opens the slash-command menu. Commands added by other extensions appear there too.", PERSIST_OPEN_HINT = "Remembers which drawers were open and which tab each one showed after a reload, so your layout comes back the way you left it.", PERSIST_WIDTH_HINT = "Remembers the width you dragged each drawer to after a reload, so panel sizes come back the way you left them.", DRAG_DROP_HINT = "Drag a tab button to reorder it or move it to the other drawer. Mouse: press and drag after a short move. Touch: press and hold, then drag. Available on desktop-sized screens (wider than 600px); on phones, use Configure Tabs instead.", RESIZE_PANELS_HINT = "Adds a thin grab bar to the inner edge of each drawer. Drag it to make the drawer wider or narrower.", DEBUG_HINT = "Writes [Canvas] messages to the browser console and enables window.__canvasDebug() for inspecting Canvas internals. Useful when reporting a bug — otherwise leave it off.", UNHIDE_VANILLA_TABS_HINT = "Keeps Lumiverse's hidden-tab list empty so Canvas can access every panel. Panels hidden in both places are unhidden in Canvas too; other Canvas-only Configure Tabs hides stay. Turning this off stops automatic un-hiding but does not re-hide panels already shown.", _settingsPanelCtx = null, _storeMod = null, _dispatchMod = null, PANEL_STYLE_ID = "sidebar-ux-panel-styles", MODE_TILE_DEFS;
+var selectModeSeq = 0, MODE_TILES_HINT = "Choose how much drawer UI Canvas adds. Vanilla keeps the stock Lumiverse drawers. Taskbar pins the tab strips to the screen edge, so tabs stay reachable even while the drawers are closed. OS mode gives every drawer a Start menu that lists every tab, plus minimize/close window controls.", DRAWER_LAYOUT_HINT = "Which screen edge the drawer tab strips sit on. Sides keeps a strip next to each drawer. Top or Bottom moves them into a single full-width strip and turns Taskbar mode on. On mobile, OS and Taskbar use the last Top/Bottom choice. Vanilla keeps its normal drawer handles and in-drawer tabs.", MAIN_SIDE_HINT = "Which side of the screen the main drawer opens from. It stays in sync with Lumiverse's own Display → Drawer side setting and with Configure Tabs → Swap drawer locations, so all three always agree.", MAIN_SIDE_SWAP_HINT = "Swapping drawer sides…", DRAWER_MODE_HINT = "Single shows one drawer, on one side of the screen. Dual adds a second drawer on the opposite side, with its own separate tabs. Each mode keeps its own saved layout, so switching back and forth restores what you had.", DRAWER_MODE_MOBILE_TASKBAR_HINT = "On phone-width screens, OS and Taskbar use only the main drawer. Choose Vanilla or a wider screen to use the second drawer.", MIRROR_COMPACT_HINT = "Matches the second drawer's open/close handle to the main drawer's size and vertical position, so the two line up. When off, the second drawer keeps its own handle size and position.", MIRROR_COMPACT_LOCK_HINT = "Only available in Dual mode. Switch Drawer mode to Dual to turn this on.", MOVE_CONTROLS_HINT = "Moves the tab strip from the drawer panel out to the screen edge, so tabs stay visible even while the drawer is closed. Taskbar mode and Top/Bottom layouts switch this on automatically.", LOCATION_LOCK_HINT = "Locked while Drawer layout is Top or Bottom: the full-width strip already sits on the screen edge, so there is nothing to move.", OS_MODE_TASKBAR_LOCK_HINT = "Locked while OS mode is on, because its window controls need the pinned strips. Turn OS mode off to change this.", OPTIONS_LOCATION_HINT = "Which drawer shows the Settings gear button. Left and Right mean that side of the screen; if no drawer is open there, the gear stays on the main drawer instead. Both puts a gear in each drawer.", START_LOCATION_HINT = "Which drawer shows the Start button. The Start menu still lists every tab from both drawers, wherever the button lives.", START_LOCATION_LOCK_HINT = "Only used in OS mode. Turn OS mode on to choose where the Start button appears.", START_EDGE_HINT = "Top/Bottom layout only: keeps the Start button at the outer end of the strip, right on the screen edge. When off, Start sits next to the tab buttons instead.", START_EDGE_INERT_HINT = "Only applies to the Top/Bottom layout — the side strips have no outer end to anchor to.", START_STRIP_TOP_HINT = "Sides layout only: lifts the Start button to the top of the vertical tab strip, above the tabs. The Settings gear button stays at the bottom. When off, Start sits in the bottom dock.", START_STRIP_TOP_INERT_HINT = 'Only applies to the Sides layout — the full-width strip has no separate top slot (use "Start button always on screen edge" there).', HIDE_BUTTONS_HINT = "Hides the small handle that opens and closes the drawer. Only available in Taskbar mode.", HIDE_BUTTONS_INERT_HINT = "Has no effect in the Top/Bottom layout: the full-width strip has no open/close handles, so they are always hidden there.", OS_WINDOW_CONTROLS_HINT = "On: every window header shows a minimize (–) and a close (X) button. Off: a single X button that minimizes, matching standard Lumiverse behavior. Either way you can close a window from its tab button’s right-click menu (long-press on touch).", OS_WINDOW_CONTROLS_LOCK_HINT = "Only used in OS mode. Turn OS mode on to change this.", CORE_TABS_HIDDEN_HINT = "Lets you hide built-in tabs (Profile, Reasoning, Loom, and so on) from Configure Tabs. OS mode turns it on automatically, because closing a built-in tab there only hides it — bring it back any time from the Start menu.", CORE_TABS_HIDDEN_OS_LOCK_HINT = "OS mode requires this on. Turn OS mode off to change it.", SHADOWS_DESKTOP_HINT = "Draws a soft shadow along the inner edge of open drawers on desktop-sized screens (wider than 600px), so they stand out from the page behind them.", SHADOWS_MOBILE_HINT = "Draws a soft shadow along the inner edge of open drawers on phone-sized screens (600px or narrower), so they stand out from the page behind them.", CHAT_REFLOW_HINT = `Smoothly slides the chat column over by the width of any open drawer, so the conversation stays centered and no drawer covers it. Stays in sync with Lumiverse's "Center chat when the sidebar is open": turning this on turns that on, and turning this off puts it back how it was. Turning the Lumiverse setting off turns this off too, and turning it back on restores this.`, WELCOME_REFLOW_HINT = "Nudges the landing page over by the width of any open drawer, so your recent chats stay centered and no drawer covers them.", SLASH_HINT = "When on, typing / in the chat input opens the slash-command menu. Commands added by other extensions appear there too.", PERSIST_OPEN_HINT = "Remembers which drawers were open and which tab each one showed after a reload, so your layout comes back the way you left it.", PERSIST_WIDTH_HINT = "Remembers the width you dragged each drawer to after a reload, so panel sizes come back the way you left them.", DRAG_DROP_HINT = "Drag a tab button to reorder it or move it to the other drawer. Mouse: press and drag after a short move. Touch: press and hold, then drag. Available on desktop-sized screens (wider than 600px); on phones, use Configure Tabs instead.", RESIZE_PANELS_HINT = "Adds a thin grab bar to the inner edge of each drawer. Drag it to make the drawer wider or narrower.", DEBUG_HINT = "Writes [Canvas] messages to the browser console and enables window.__canvasDebug() for inspecting Canvas internals. Useful when reporting a bug — otherwise leave it off.", UNHIDE_VANILLA_TABS_HINT = "Keeps Lumiverse's hidden-tab list empty so Canvas can access every panel. Panels hidden in both places are unhidden in Canvas too; other Canvas-only Configure Tabs hides stay. Turning this off stops automatic un-hiding but does not re-hide panels already shown.", _settingsPanelCtx = null, _storeMod = null, _dispatchMod = null, PANEL_STYLE_ID = "sidebar-ux-panel-styles", MODE_TILE_DEFS;
 var init_panel = __esm(() => {
   init_track_warning();
   init_state();
@@ -25083,6 +29103,58 @@ var init_panel = __esm(() => {
   ];
 });
 
+// src/tabs/native-organization.ts
+function adoptNativeOrganization(layout, host) {
+  const saved = layout && typeof layout === "object" ? layout : {};
+  let model = buildModelFromLayout(saved, (id) => host.findKey(id));
+  const native = findHostStoreApi()?.getState?.()?.drawerSettings ?? refreshHostDrawerSettings();
+  const raw = Array.isArray(native?.layout) ? native.layout : [];
+  const fingerprint = JSON.stringify(raw);
+  const known = (typeof native?.canvasOrganizationProjection === "string" ? [native.canvasOrganizationProjection, saved.nativeOrganizationBaseline] : [saved.nativeOrganizationProjection, saved.nativeOrganizationBaseline]).filter((v) => typeof v === "string");
+  const changedOutside = known.length > 0 && !known.includes(fingerprint);
+  if (changedOutside || !saved.organization) {
+    model = reduce(model, { t: "setOrganization", organization: raw.length || changedOutside ? importNativeOrganization(raw.length ? raw : (native?.tabOrder ?? []).map((tabId) => ({ type: "tab", tabId })), model, (id) => host.findKey(id)) : normalizeOrganization(model) });
+  }
+  return { ...saved, ...serializeModelToLayout({ ...model, nativeOrganizationBaseline: fingerprint }, (key) => host.resolve(key), saved.version ?? "unknown") };
+}
+function keepNativeDisableProjection(host) {
+  let projection = null;
+  const addresses = {};
+  const capture = () => {
+    const model = getModel();
+    if (!model?.organization)
+      return;
+    Object.assign(addresses, model.nativeAddresses);
+    for (const key of [...model.primary, ...model.secondary]) {
+      const id = host.resolve(key);
+      if (id)
+        addresses[key] = id;
+    }
+    projection = projectNativeOrganization(model.organization, (key) => host.resolve(key) ?? addresses[key] ?? null);
+  };
+  capture();
+  const stop = onModelChanged(capture);
+  return () => {
+    stop();
+    if (!projection)
+      return;
+    const api = findHostStoreApi();
+    const current = api?.getState?.()?.drawerSettings ?? refreshHostDrawerSettings() ?? {};
+    const layout = projection;
+    const tabOrder = layout.flatMap((item) => item.type === "tab" ? [item.tabId] : item.type === "folder" ? item.children : []);
+    const settings = { ...current, layout, tabOrder, canvasOrganizationProjection: JSON.stringify(layout) };
+    if (!callHostStoreAction("setSetting", "drawerSettings", settings) && !patchHostDrawerSettings(settings))
+      console.warn("[canvas] Native folder projection could not be saved: host settings bridge unavailable.");
+  };
+}
+var init_native_organization = __esm(() => {
+  init_layout_model();
+  init_reduce();
+  init_host_settings();
+  init_store();
+  init_dispatch();
+});
+
 // src/layout/mode-recovery.ts
 function isMobileViewportLocal3() {
   try {
@@ -25107,6 +29179,8 @@ function planModeRecovery(layout) {
       return null;
     const slot = isOsModeEnabled() ? getOsDualLayoutSlot() : getDualLayoutSlot();
     if (!slot || !layoutHasTabs(slot))
+      return null;
+    if (!Array.isArray(slot.detachedTabs) || slot.detachedTabs.length === 0)
       return null;
     if (!slotResolves(slot, (id) => host.findKey(id) ?? null))
       return null;
@@ -25212,6 +29286,34 @@ var init_mode_recovery = __esm(() => {
 
 // src/frontend.ts
 init_boot_diag();
+
+// src/lifecycle/dom-sweep.ts
+var PREFIXES = ["sidebar-ux-", "canvas-"];
+var hasPrefix = (name) => PREFIXES.some((p) => name.startsWith(p));
+function sweepCanvasDom(doc = typeof document === "undefined" ? undefined : document) {
+  if (!doc)
+    return;
+  for (const style of Array.from(doc.querySelectorAll("style[id]"))) {
+    if (hasPrefix(style.id))
+      style.remove();
+  }
+  for (const el of [doc.documentElement, doc.body]) {
+    if (!el)
+      continue;
+    for (const cls of Array.from(el.classList))
+      if (hasPrefix(cls))
+        el.classList.remove(cls);
+    const style = el.style;
+    const vars = [];
+    for (let i = 0;i < style.length; i++) {
+      const prop = style.item(i);
+      if (prop.startsWith("--") && hasPrefix(prop.slice(2)))
+        vars.push(prop);
+    }
+    for (const prop of vars)
+      style.removeProperty(prop);
+  }
+}
 
 // src/setup.ts
 init_panel();
@@ -25341,6 +29443,7 @@ function applyMainDrawer(layout) {
 // src/setup.ts
 init_layout_load();
 init_layout_repo();
+init_session_sync();
 init_settings_repo();
 init_tag_buttons();
 init_buttons();
@@ -25348,6 +29451,7 @@ init_state();
 init_registry();
 init_mode_reveal();
 init_cleanup();
+init_adopt_host_hidden();
 init_main_persist();
 init_mobile_exclusion();
 init_drawer_sync();
@@ -25688,10 +29792,15 @@ function startContextMenuListener() {
     return;
   const docCtxCapture = (e) => {
     const evt = e;
+    if (evt.target?.closest?.(".canvas-tab-context-menu")) {
+      evt.preventDefault();
+      evt.stopPropagation();
+      return;
+    }
     hideAssignmentMenu();
     const target = evt.target;
     const tabBtn = target?.closest?.("button[title]");
-    if (!tabBtn) {
+    if (!tabBtn || tabBtn.hasAttribute("data-canvas-organization") || String(tabBtn.className).includes("folderTabBtn")) {
       _pendingTabInfo = null;
       return;
     }
@@ -25737,7 +29846,13 @@ function startContextMenuListener() {
       return;
     hideAssignmentMenu();
   };
-  const docScroll = () => hideAssignmentMenu();
+  const docScroll = (e) => {
+    const t = e.target;
+    const menu = document.querySelector(".canvas-tab-context-menu");
+    if (menu && t && menu.contains(t))
+      return;
+    hideAssignmentMenu();
+  };
   const docKey = (e) => {
     if (e.key === "Escape")
       hideAssignmentMenu();
@@ -26242,6 +30357,9 @@ init_canvas_hidden();
 init_secondary();
 init_secondary_drawer();
 init_buttons();
+init_dispatch();
+init_desktop_widths();
+init_host_navigation();
 init_drawer_observer();
 init_identity();
 init_main_mirror_drawer();
@@ -26283,6 +30401,13 @@ var _worldNotifies = new Set;
 function emitWorldChanged() {
   for (const notify of Array.from(_worldNotifies))
     notify();
+}
+function isPhoneViewport() {
+  try {
+    return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(max-width: 600px)").matches;
+  } catch {
+    return false;
+  }
 }
 function readSecondaryWidth2() {
   if (typeof document === "undefined")
@@ -26333,7 +30458,7 @@ function entryLocationFor(tab, assignments) {
 }
 function buildHostEntry(tab) {
   const assignments = getTabAssignments();
-  const location = entryLocationFor(tab, assignments);
+  const location2 = entryLocationFor(tab, assignments);
   const key = tab.key;
   const canvasHidden = new Set(getCanvasHiddenTabIds());
   const hostHidden = !isMainMirrorActive() ? getHostDrawerSettings()?.hiddenTabIds ? new Set(getHostDrawerSettings().hiddenTabIds) : new Set : new Set;
@@ -26344,7 +30469,7 @@ function buildHostEntry(tab) {
     key,
     liveId: tab.id,
     isBuiltin: !tab.extensionId,
-    location,
+    location: location2,
     isHidden,
     isActiveInPrimary: primaryActive === tab.id,
     isActiveInSecondary: secondaryActive === tab.id,
@@ -26353,7 +30478,7 @@ function buildHostEntry(tab) {
 }
 function buildEntryFromAssignment(tabKey) {
   const assignments = getTabAssignments();
-  const location = assignments.get(tabKey) === "secondary" ? "secondary" : "primary";
+  const location2 = assignments.get(tabKey) === "secondary" ? "secondary" : "primary";
   const liveId = resolveTabKey(tabKey);
   const canvasHidden = new Set(getCanvasHiddenTabIds());
   const isHidden = liveId !== null && canvasHidden.has(liveId);
@@ -26363,7 +30488,7 @@ function buildEntryFromAssignment(tabKey) {
     key: tabKey,
     liveId: "",
     isBuiltin: false,
-    location,
+    location: location2,
     isHidden,
     isActiveInPrimary: liveId !== null && primaryActive === liveId,
     isActiveInSecondary: liveId !== null && secondaryActive === liveId,
@@ -26420,7 +30545,7 @@ class LumiverseHost {
           armGhostRetry(tabKey);
           setGhostPresentationPending(tabKey, true);
         }
-        if (nowMs - missingSince >= GHOST_FACADE_GRACE_MS) {
+        if (nowMs - missingSince >= GHOST_FACADE_GRACE_MS && !getModel()?.organization) {
           dlog("[host] observe: extension key absent past ghost grace — dropping from observed world", {
             key: tabKey,
             missingForMs: nowMs - missingSince
@@ -26470,11 +30595,27 @@ class LumiverseHost {
       } catch {}
     }
     const primaryOpen = shellOwnsPrimary ? shellPrimaryOpen : isMainDrawerOpen();
-    const primaryWidth = shellOwnsPrimary ? shellPrimaryWidth || getMainDrawerWidth() || DEFAULT_WIDTH : getMainDrawerWidth() || DEFAULT_WIDTH;
+    let primaryWidth = shellOwnsPrimary ? shellPrimaryWidth || getMainDrawerWidth() || DEFAULT_WIDTH : getMainDrawerWidth() || DEFAULT_WIDTH;
     const secondaryOpen = isSecondarySidebarOpen();
-    const secondaryWidth = readSecondaryWidth2();
+    let secondaryWidth = readSecondaryWidth2();
+    const owned = getModel();
+    if (owned) {
+      const phone = isPhoneViewport();
+      if (phone || isPhoneWidthActive("primary"))
+        primaryWidth = owned.drawers.primary.width;
+      if (phone || isPhoneWidthActive("secondary"))
+        secondaryWidth = owned.drawers.secondary.width;
+    }
     return {
-      tabs: entries,
+      tabs: getModel()?.organization ? entries.sort((a, b) => {
+        const model = getModel();
+        const order = [...model.primary, ...model.secondary];
+        const rank = (entry) => {
+          const index = order.indexOf(entry.key);
+          return index < 0 ? order.length : index;
+        };
+        return rank(a) - rank(b);
+      }) : entries,
       inventory: drawerObserver.getSnapshot(),
       drawerSide,
       primaryOpen,
@@ -26521,6 +30662,8 @@ class LumiverseHost {
   async setOrder(side, ids) {
     try {
       dlog("[host] setOrder:start", { side, ids });
+      if (getModel()?.organization)
+        return "ok";
       if (side === "secondary") {
         if (!secondaryTabButtonsReady(ids)) {
           dlog("[host] setOrder:secondary-not-ready", { ids });
@@ -26604,7 +30747,8 @@ class LumiverseHost {
         return "degraded";
       }
       try {
-        hostBtn.click();
+        if (!navigateHostTab(id))
+          return "degraded";
       } catch {}
       return "ok";
     } catch {
@@ -26749,9 +30893,11 @@ function setup(ctx) {
   setSettingsRepoBackendCtx(ctx);
   const unsubLayoutSaveResults = bindLayoutSaveResultBridge();
   const unsubSettingsSaveResults = bindSettingsSaveResultBridge();
+  const unsubSessionSync = bindSessionSync();
   registerCleanup(() => {
     unsubLayoutSaveResults();
     unsubSettingsSaveResults();
+    unsubSessionSync();
   });
   registerCleanup(startTrackCheck(ctx));
   setHostBridgeContext(ctx);
@@ -26776,6 +30922,9 @@ function setup(ctx) {
   });
   registerCleanup(unsuppressMainDrawer);
   registerCleanup(cancelModeReveal);
+  registerCleanup(() => returnHiddenTabsToHost({
+    unhideVanillaTabs: () => !!getSettings().unhideVanillaTabs
+  }));
   registerCleanup(resetCanvasHiddenTabIds);
   registerCleanup(cancelScheduledHiddenTabsSync);
   const flushOnUnload = () => {
@@ -26932,6 +31081,9 @@ function setup(ctx) {
     dlog(`drawerObserver.start`);
     drawerObserver.start();
     dlog(`drawerObserver.start done`);
+    registerCleanup(startHostHiddenAdoption({
+      unhideVanillaTabs: () => !!getSettings().unhideVanillaTabs
+    }));
     dlog(`initSecondaryDrawer`);
     initSecondaryDrawer(ctx);
     dlog(`initSecondaryDrawer done`);
@@ -26955,7 +31107,16 @@ function setup(ctx) {
     const coreHost = new LumiverseHost;
     try {
       dlog(`bootstrapFromLayout:start`);
-      bootstrapFromLayout(layout, coreHost, CANVAS_VERSION);
+      const organization = await Promise.resolve().then(() => (init_native_organization(), {}));
+      if (!isCurrent())
+        return;
+      const organizationLayout = adoptNativeOrganization(layout, coreHost);
+      bootstrapFromLayout(organizationLayout, coreHost, CANVAS_VERSION);
+      registerCleanup(keepNativeDisableProjection(coreHost));
+      const folders = await Promise.resolve().then(() => (init_folder_ui(), {}));
+      if (!isCurrent())
+        return;
+      registerCleanup(mountFolders());
       dlog(`bootstrapFromLayout:returned (async reconcile still in flight)`);
       bootStep(`bootstrap gen=${generation}`);
     } catch (bootstrapErr) {
@@ -27046,6 +31207,7 @@ function setup(ctx) {
     plog(`setup teardown gen=${generation}`);
     endLifecycle(generation);
     cleanupAll();
+    sweepCanvasDom();
     cancelLoadSavedLayout();
     disarmLayoutRepo();
     disarmSettingsRepo();
