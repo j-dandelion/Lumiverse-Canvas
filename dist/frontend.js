@@ -6604,120 +6604,615 @@ var init_host_preload = __esm(() => {
   };
 });
 
-// src/tabs/host-navigation.ts
-function leaveNativeFolderBrowser() {
-  const layout = getHostDrawerSettings()?.layout;
-  if (!Array.isArray(layout))
-    return;
-  const ids = new Set(layout.filter((item) => item?.type === "folder").map((item) => item.id));
+// src/tabs/live-tab-order.ts
+function readVisibleTabIdsFromList(list) {
+  if (!list)
+    return [];
+  const out = [];
+  for (const el of Array.from(list.querySelectorAll('button[data-tab-id], button.sidebar-ux-main-tab-mirror-btn, button[class*="tabBtnExtension"]'))) {
+    if (isSettingsButton(el))
+      continue;
+    if (el.style?.display === "none" || el.getAttribute("aria-hidden") === "true" || el.hasAttribute?.("data-canvas-folder-member"))
+      continue;
+    const hasAttr = el.getAttribute("data-tab-id") !== null;
+    const id = buttonTabId(el);
+    if (id) {
+      if (!hasAttr && !_titleResolvedLogged.has(id)) {
+        _titleResolvedLogged.add(id);
+        dlog("[live-order] no data-tab-id button counted via title fallback", {
+          id,
+          title: el.getAttribute("title") || el.getAttribute("aria-label") || null,
+          cls: String(el.className || ""),
+          parentCls: el.parentElement ? String(el.parentElement.className || "") : null
+        });
+      }
+      out.push(id);
+    }
+  }
+  return out;
+}
+function readLivePrimaryTabIds() {
+  const mirrorMain = document.querySelector(".sidebar-ux-main-tab-list-mirror .sidebar-ux-tab-list-main");
+  if (mirrorMain)
+    return readVisibleTabIdsFromList(mirrorMain);
   const sidebar = getMainSidebar();
   if (!sidebar)
-    return;
-  let fiber = getFiberFromElement(sidebar);
-  while (fiber) {
-    let hook = fiber.memoizedState;
-    for (let i = 0;hook && i < 60; i++, hook = hook.next) {
-      if (typeof hook.memoizedState === "string" && ids.has(hook.memoizedState) && typeof hook.queue?.dispatch === "function")
-        hook.queue.dispatch(null);
-    }
-    fiber = fiber.return;
-  }
+    return [];
+  const tabList = sidebar.querySelector('[class*="tabListWrap"] > [class*="tabList"]') || sidebar.querySelector('[class*="tabList"]');
+  return readVisibleTabIdsFromList(tabList);
 }
-function canonicalHostTabId(id) {
-  return id === "ooc" || id === "feedback" ? "council" : id;
+function readLiveSecondaryTabIds() {
+  return readVisibleTabIdsFromList(getSecondaryTabList());
 }
-function hostDrawerTab() {
-  const tab = findHostStoreApi()?.getState?.()?.drawerTab;
-  return typeof tab === "string" && tab ? tab : null;
-}
-function hostHasTab(id) {
-  const tab = hostDrawerTab();
-  return tab != null && canonicalHostTabId(tab) === canonicalHostTabId(id);
-}
-function navigateHostTab(id, suppliedButton) {
-  internalNavigation++;
-  try {
-    preloadHostDrawerTab(id, suppliedButton ?? null);
-    leaveNativeFolderBrowser();
-    const button = suppliedButton ?? findMainTabButton(id);
-    const visible = !!button && button.getAttribute("aria-hidden") !== "true";
-    if (visible)
-      button.click();
-    if (hostHasTab(id))
-      return true;
-    if (visible) {
-      dlog(`[tabmove] host click did not select ${id} (drawerTab=${hostDrawerTab() ?? "none"}); setDrawerTab`);
-      return callHostStoreAction("setDrawerTab", id);
-    }
-    return callHostStoreAction("openDrawer", id);
-  } finally {
-    internalNavigation--;
-  }
-}
-function observeExplicitHostNavigation() {
-  const api = findHostStoreApi(), original = api?.getState?.()?.openDrawer;
-  if (!api?.setState || typeof original !== "function")
-    return () => {};
-  const generation = currentLifecycleGeneration();
-  const wrapped = function(...args) {
-    const ev = typeof window !== "undefined" ? window.event : undefined;
-    const synthetic = !!ev && ev.isTrusted === false;
-    if (!internalNavigation && !synthetic && isLifecycleCurrent(generation) && typeof args[0] === "string") {
-      const key = getHost()?.findKey(args[0]), model = getModel();
-      if (key && model) {
-        const side = model.secondary.includes(key) ? "secondary" : "primary";
-        if (model.folderBrowser?.[side])
-          dispatch({ t: "activate", key, side });
-      }
-    }
-    return original.apply(this, args);
-  };
-  const originalModal = api.getState?.()?.openModal;
-  const wrappedModal = function(...args) {
-    if (args[0] === "configureTabs" && isLifecycleCurrent(generation)) {
-      Promise.resolve().then(() => (init_configure_modal(), {})).then((module) => {
-        if (isLifecycleCurrent(generation))
-          openConfigureTabsModal();
-      });
-      return;
-    }
-    if (typeof originalModal === "function")
-      return originalModal.apply(this, args);
-  };
-  api.setState({ openDrawer: wrapped, ...typeof originalModal === "function" ? { openModal: wrappedModal } : {} });
-  return () => {
-    if (api.getState?.()?.openDrawer === wrapped)
-      api.setState?.({ openDrawer: original });
-    if (api.getState?.()?.openModal === wrappedModal)
-      api.setState?.({ openModal: originalModal });
-  };
-}
-var internalNavigation = 0;
-var init_host_navigation = __esm(() => {
-  init_store();
-  init_log();
-  init_host_settings();
-  init_fiber();
-  init_dispatch();
+var _titleResolvedLogged;
+var init_live_tab_order = __esm(() => {
   init_buttons();
-  init_host_preload();
+  init_secondary();
+  init_log();
+  _titleResolvedLogged = new Set;
 });
 
-// src/os/start-strip-top-gate.ts
-function isStartAtStripTopGate() {
-  try {
-    if (!getSettings().startButtonAtStripTop)
-      return false;
-    if (isHorizontalStrip())
-      return false;
-    return !isMobileViewport();
-  } catch {
-    return !!getSettings().startButtonAtStripTop && getSettings().drawerLocation === "sides";
+// src/tabs/ghost-presentation.ts
+function isGhostPresentationPending(key) {
+  return _pendingKeys.has(key);
+}
+function getGhostPresentationPendingKeys() {
+  return Array.from(_pendingKeys);
+}
+function onGhostPresentationChanged(listener) {
+  _listeners.add(listener);
+  return () => _listeners.delete(listener);
+}
+function setGhostPresentationPending(key, pending) {
+  const changed = pending ? !_pendingKeys.has(key) : _pendingKeys.has(key);
+  if (!changed)
+    return;
+  if (pending)
+    _pendingKeys.add(key);
+  else
+    _pendingKeys.delete(key);
+  for (const listener of Array.from(_listeners)) {
+    try {
+      listener(key, pending);
+    } catch {}
   }
 }
-var init_start_strip_top_gate = __esm(() => {
-  init_state();
-  init_mobile_exclusion();
+function clearGhostPresentationPending() {
+  for (const key of Array.from(_pendingKeys)) {
+    setGhostPresentationPending(key, false);
+  }
+}
+var _pendingKeys, _listeners;
+var init_ghost_presentation = __esm(() => {
+  _pendingKeys = new Set;
+  _listeners = new Set;
+});
+
+// src/host/lumiverse/implementation.ts
+function clearGhostRetry(key) {
+  const timer = _ghostRetryTimers.get(key);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    _ghostRetryTimers.delete(key);
+  }
+}
+function armGhostRetry(key) {
+  clearGhostRetry(key);
+  const gen = currentLifecycleGeneration();
+  const timer = setTimeout(() => {
+    _ghostRetryTimers.delete(key);
+    if (!isLifecycleCurrent(gen))
+      return;
+    emitWorldChanged();
+  }, GHOST_FACADE_GRACE_MS + 250);
+  _ghostRetryTimers.set(key, timer);
+}
+function forgetMissingFacadeKey(key, restorePresentation = true) {
+  _facadeMissingSince.delete(key);
+  clearGhostRetry(key);
+  if (restorePresentation)
+    setGhostPresentationPending(key, false);
+}
+function emitWorldChanged() {
+  for (const notify of Array.from(_worldNotifies))
+    notify();
+}
+function isPhoneViewport() {
+  try {
+    return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(max-width: 600px)").matches;
+  } catch {
+    return false;
+  }
+}
+function readSecondaryWidth() {
+  if (typeof document === "undefined")
+    return DEFAULT_WIDTH;
+  return parseFloat(document.documentElement.style.getPropertyValue(SECONDARY_WIDTH_VAR)) || DEFAULT_WIDTH;
+}
+function classifyTab(tabId, drawerExtensionId) {
+  const bridge = getHostBridge();
+  if (bridge?.ui?.getBuiltInTabRoot) {
+    try {
+      if (bridge.ui.getBuiltInTabRoot(tabId))
+        return "builtin";
+    } catch {}
+  }
+  return !drawerExtensionId || drawerExtensionId === "unknown" ? "builtin" : "extension";
+}
+function tabKeyFromDrawerTab(t) {
+  if (classifyTab(t.id, t.extensionId) === "builtin")
+    return builtinKey(t.id);
+  return extensionKey(t.extensionId || "unknown", t.title);
+}
+function liveDrawerTabs() {
+  return drawerObserver.getAllTabs().map((tab) => ({
+    id: tab.tabId,
+    extensionId: tab.extensionId === "unknown" ? "" : tab.extensionId,
+    title: tab.title,
+    root: tab.button,
+    titles: tab.titles,
+    key: tab.key ?? tabKeyFromDrawerTab({ id: tab.tabId, extensionId: tab.extensionId, title: tab.title })
+  }));
+}
+function resolveTabKey(key) {
+  return liveIdForKey(key, liveDrawerTabs());
+}
+function entryLocationFor(tab, assignments) {
+  const direct = assignments.get(tab.key ?? tabKeyFromDrawerTab(tab));
+  if (direct)
+    return direct;
+  for (const [facadeKey, side] of assignments) {
+    const builtin = parseBuiltinKey(facadeKey);
+    if (builtin && builtin === tab.title)
+      return side;
+    const ext = parseExtensionKey(facadeKey);
+    if (ext && ext.tabName === tab.title)
+      return side;
+  }
+  return "primary";
+}
+function buildHostEntry(tab) {
+  const assignments = getTabAssignments();
+  const location2 = entryLocationFor(tab, assignments);
+  const key = tab.key;
+  const canvasHidden = new Set(getCanvasHiddenTabIds());
+  const hostHidden = !isMainMirrorActive() ? getHostDrawerSettings()?.hiddenTabIds ? new Set(getHostDrawerSettings().hiddenTabIds) : new Set : new Set;
+  const isHidden = canvasHidden.has(tab.id) || hostHidden.has(tab.id);
+  const primaryActive = resolvePrimaryActiveTabId();
+  const secondaryActive = getActiveSecondaryTabId();
+  return {
+    key,
+    liveId: tab.id,
+    isBuiltin: !tab.extensionId,
+    location: location2,
+    isHidden,
+    isActiveInPrimary: primaryActive === tab.id,
+    isActiveInSecondary: secondaryActive === tab.id,
+    hasContentRoot: tab.root != null
+  };
+}
+function buildEntryFromAssignment(tabKey) {
+  const assignments = getTabAssignments();
+  const location2 = assignments.get(tabKey) === "secondary" ? "secondary" : "primary";
+  const liveId = resolveTabKey(tabKey);
+  const canvasHidden = new Set(getCanvasHiddenTabIds());
+  const isHidden = liveId !== null && canvasHidden.has(liveId);
+  const primaryActive = resolvePrimaryActiveTabId();
+  const secondaryActive = getActiveSecondaryTabId();
+  return {
+    key: tabKey,
+    liveId: "",
+    isBuiltin: false,
+    location: location2,
+    isHidden,
+    isActiveInPrimary: liveId !== null && primaryActive === liveId,
+    isActiveInSecondary: liveId !== null && secondaryActive === liveId,
+    hasContentRoot: false
+  };
+}
+function mainShellOwnsPrimarySurface() {
+  try {
+    return typeof document !== "undefined" && document.documentElement.classList.contains(CANVAS_MAIN_ACTIVE_CLASS) && !isMainDrawerRestorePending();
+  } catch {
+    return false;
+  }
+}
+
+class LumiverseHost {
+  _dispose = null;
+  shutdown() {
+    this._dispose?.();
+    this._dispose = null;
+    for (const key of Array.from(_ghostRetryTimers.keys()))
+      clearGhostRetry(key);
+    _facadeMissingSince.clear();
+    clearGhostPresentationPending();
+  }
+  observe() {
+    findStoreData(true);
+    const liveTabs = liveDrawerTabs();
+    const seen = new Set;
+    const entries = [];
+    for (const t of liveTabs) {
+      const key = t.key;
+      seen.add(key);
+      forgetMissingFacadeKey(key);
+      entries.push(buildHostEntry(t));
+    }
+    const liveByTitle = new Map;
+    for (const t of liveTabs) {
+      if (!liveByTitle.has(t.title))
+        liveByTitle.set(t.title, t.key);
+    }
+    const assignments = getTabAssignments();
+    for (const [tabKey] of assignments) {
+      if (seen.has(tabKey))
+        continue;
+      const title = parseBuiltinKey(tabKey) ?? parseExtensionKey(tabKey)?.tabName;
+      if (title && liveByTitle.has(title))
+        continue;
+      if (isExtensionKey(tabKey)) {
+        const nowMs = Date.now();
+        let missingSince = _facadeMissingSince.get(tabKey);
+        if (missingSince === undefined) {
+          missingSince = nowMs;
+          _facadeMissingSince.set(tabKey, missingSince);
+          armGhostRetry(tabKey);
+          setGhostPresentationPending(tabKey, true);
+        }
+        if (nowMs - missingSince >= GHOST_FACADE_GRACE_MS && !getModel()?.organization) {
+          dlog("[host] observe: extension key absent past ghost grace — dropping from observed world", {
+            key: tabKey,
+            missingForMs: nowMs - missingSince
+          });
+          forgetMissingFacadeKey(tabKey, false);
+          continue;
+        }
+      }
+      entries.push(buildEntryFromAssignment(tabKey));
+      seen.add(tabKey);
+    }
+    for (const key of Array.from(_facadeMissingSince.keys())) {
+      if (!assignments.has(key))
+        forgetMissingFacadeKey(key);
+    }
+    const secondaryIds = readVisibleTabIdsFromList(getSecondaryTabList());
+    if (secondaryIds.length > 0) {
+      const primaryEntries = entries.filter((e) => e.location !== "secondary");
+      const secondaryEntries = entries.filter((e) => e.location === "secondary");
+      const byLiveId = new Map(secondaryEntries.map((e) => [e.liveId, e]));
+      const ordered = [];
+      const placed = new Set;
+      for (const id of secondaryIds) {
+        const entry = byLiveId.get(id);
+        if (entry && !placed.has(id)) {
+          ordered.push(entry);
+          placed.add(id);
+        }
+      }
+      for (const e of secondaryEntries) {
+        if (!placed.has(e.liveId))
+          ordered.push(e);
+      }
+      entries.length = 0;
+      entries.push(...primaryEntries, ...ordered);
+    }
+    const drawerSide = getMainDrawerSide() === "left" ? "left" : "right";
+    let shellOwnsPrimary = false;
+    let shellPrimaryOpen = false;
+    let shellPrimaryWidth = 0;
+    if (mainShellOwnsPrimarySurface()) {
+      shellOwnsPrimary = true;
+      try {
+        shellPrimaryOpen = document.documentElement.classList.contains(CANVAS_MAIN_OPEN_CLASS);
+        const w = parseFloat(document.documentElement.style.getPropertyValue(MAIN_MIRROR_WIDTH_VAR));
+        shellPrimaryWidth = isFinite(w) && w > 0 ? w : 0;
+      } catch {}
+    }
+    const primaryOpen = shellOwnsPrimary ? shellPrimaryOpen : isMainDrawerOpen();
+    let primaryWidth = shellOwnsPrimary ? shellPrimaryWidth || getMainDrawerWidth() || DEFAULT_WIDTH : getMainDrawerWidth() || DEFAULT_WIDTH;
+    const secondaryOpen = isSecondarySidebarOpen();
+    let secondaryWidth = readSecondaryWidth();
+    const owned = getModel();
+    if (owned) {
+      const phone = isPhoneViewport();
+      if (phone || isPhoneWidthActive("primary"))
+        primaryWidth = owned.drawers.primary.width;
+      if (phone || isPhoneWidthActive("secondary"))
+        secondaryWidth = owned.drawers.secondary.width;
+    }
+    return {
+      tabs: getModel()?.organization ? entries.sort((a, b) => {
+        const model = getModel();
+        const order = [...model.primary, ...model.secondary];
+        const rank = (entry) => {
+          const index = order.indexOf(entry.key);
+          return index < 0 ? order.length : index;
+        };
+        return rank(a) - rank(b);
+      }) : entries,
+      inventory: drawerObserver.getSnapshot(),
+      drawerSide,
+      primaryOpen,
+      primaryWidth,
+      secondaryOpen,
+      secondaryWidth
+    };
+  }
+  resolve(key) {
+    return resolveTabKey(key);
+  }
+  findKey(id) {
+    const tabs = liveDrawerTabs();
+    if (isBuiltinKey(id) || isExtensionKey(id)) {
+      const live = liveIdForKey(id, tabs);
+      if (live !== null) {
+        const key = keyForLiveId(live, tabs);
+        if (key !== null)
+          return key;
+      }
+      return null;
+    }
+    return keyForLiveId(id, tabs);
+  }
+  async placeTab(id, to) {
+    try {
+      const assignments = getTabAssignments();
+      const key = this.findKey(id) ?? id;
+      const current = assignments.get(key) ?? "primary";
+      if (current === to)
+        return { placed: true };
+      ensureSecondaryShellMounted({ initialOpen: false });
+      if (to === "secondary") {
+        await assignToSecondary(id);
+        return { placed: true };
+      } else {
+        await unassignFromSecondary(id);
+        return { placed: true };
+      }
+    } catch (e) {
+      return { placed: false, reason: String(e) };
+    }
+  }
+  async setOrder(side, ids) {
+    try {
+      dlog("[host] setOrder:start", { side, ids });
+      if (getModel()?.organization)
+        return "ok";
+      if (side === "secondary") {
+        if (!secondaryTabButtonsReady(ids)) {
+          dlog("[host] setOrder:secondary-not-ready", { ids });
+          return "degraded";
+        }
+        reorderSecondaryTabButtons(ids);
+        return "ok";
+      }
+      reorderHostMainTabButtons(ids);
+      dlog("[host] setOrder:dom-reordered", { side, ids });
+      return "ok";
+    } catch {
+      return "failed";
+    }
+  }
+  async setHidden(_side, ids) {
+    try {
+      const armedGeneration = currentLifecycleGeneration();
+      const assignments = getTabAssignments();
+      const sideIds = new Set;
+      for (const tab of liveDrawerTabs()) {
+        const assignedSide = assignments.get(tab.key);
+        if (assignedSide === "secondary" === (_side === "secondary")) {
+          sideIds.add(tab.id);
+        }
+      }
+      for (const [key, assignedSide] of assignments) {
+        if (assignedSide === "secondary" === (_side === "secondary"))
+          sideIds.add(key);
+      }
+      const canvasOtherSide = getCanvasHiddenTabIds().filter((id) => !sideIds.has(id));
+      const closedOnlyLiveIds = new Set;
+      try {
+        await Promise.resolve().then(() => init_dispatch());
+        const model = getModel();
+        if (model && model.closed.length > 0) {
+          const hiddenKeys = new Set(model.hidden);
+          for (const key of model.closed) {
+            if (hiddenKeys.has(key))
+              continue;
+            const liveId = resolveTabKey(key);
+            if (liveId)
+              closedOnlyLiveIds.add(liveId);
+          }
+        }
+      } catch {}
+      if (!isLifecycleCurrent(armedGeneration)) {
+        dlog("[host] setHidden: dropped post-teardown continuation");
+        return "degraded";
+      }
+      setCanvasHiddenTabIds([
+        ...canvasOtherSide,
+        ...ids.filter((id) => !closedOnlyLiveIds.has(id))
+      ]);
+      const effective = new Set([
+        ...canvasOtherSide,
+        ...ids,
+        ...closedOnlyLiveIds
+      ]);
+      applyHiddenTabIdsToMirror(effective);
+      applyHiddenTabIdsToSecondary(effective);
+      applyHiddenTabIdsToHostMain(effective);
+      return "ok";
+    } catch {
+      return "failed";
+    }
+  }
+  async activate(side, id) {
+    try {
+      if (side === "secondary") {
+        showSecondaryTab(id, { silent: true });
+        return "ok";
+      }
+      const tabs = liveDrawerTabs();
+      const tab = tabs.find((t) => t.id === id);
+      if (!tab)
+        return "degraded";
+      const hostBtn = findMainTabButton(id);
+      if (!hostBtn) {
+        dlog("[host] activate: findMainTabButton returned null", { side, id });
+        return "degraded";
+      }
+      try {
+        if (!navigateHostTab(id))
+          return "degraded";
+      } catch {}
+      return "ok";
+    } catch {
+      return "failed";
+    }
+  }
+  async setDrawer(side, s) {
+    try {
+      if (side === "secondary") {
+        if (s.open) {
+          openSecondarySidebar();
+        } else {
+          closeSecondarySidebar();
+        }
+        if (s.width > 0 && typeof document !== "undefined") {
+          document.documentElement.style.setProperty(SECONDARY_WIDTH_VAR, `${s.width}px`);
+        }
+        return "ok";
+      }
+      if (mainShellOwnsPrimarySurface()) {
+        dlog("[host] setDrawer: shell owns primary — stale echo suppressed", {
+          open: s.open,
+          width: s.width
+        });
+        return "ok";
+      }
+      const current = getHostDrawerSettings();
+      if (current) {
+        const patch = {};
+        if (s.width > 0) {
+          patch.width = s.width;
+        }
+        patchHostDrawerSettings({ ...current, ...patch });
+      }
+      const { applyMainMirrorDrawer } = await Promise.resolve().then(() => (init_main_mirror_drawer(), {}));
+      if (s.open) {
+        openCanvasMainDrawer();
+      } else {
+        closeCanvasMainDrawer();
+      }
+      if (s.width > 0) {
+        if (typeof document !== "undefined") {
+          document.documentElement.style.setProperty(MAIN_MIRROR_WIDTH_VAR, `${s.width}px`);
+        }
+      }
+      return "ok";
+    } catch {
+      return "failed";
+    }
+  }
+  async setSide(side) {
+    try {
+      const ds = await Promise.resolve().then(() => (init_drawer_sync(), {}));
+      const res = await applyCanvasSideChange(side);
+      dlog("[host] setSide", { side, result: res.writeOk ? "ok" : "degraded" });
+      return res.writeOk ? "ok" : "degraded";
+    } catch {
+      return "failed";
+    }
+  }
+  onWorldChanged(cb) {
+    let disposed = false;
+    let scheduled = false;
+    const notify = () => {
+      if (disposed || scheduled)
+        return;
+      scheduled = true;
+      queueMicrotask(() => {
+        scheduled = false;
+        if (!disposed)
+          cb();
+      });
+    };
+    _worldNotifies.add(notify);
+    const unreg1 = drawerObserver.onTabRegistered(notify);
+    const unreg2 = drawerObserver.onTabUnregistered(notify);
+    let sidebarObserver = null;
+    const sidebar = getMainSidebar();
+    if (sidebar) {
+      sidebarObserver = new MutationObserver(notify);
+      sidebarObserver.observe(sidebar, { childList: true, subtree: true });
+    }
+    let bodyObserver = null;
+    if (!sidebar && typeof document !== "undefined" && document.body) {
+      bodyObserver = new MutationObserver(() => {
+        const readySidebar = getMainSidebar();
+        if (!readySidebar || sidebarObserver || disposed)
+          return;
+        drawerObserver.start();
+        sidebarObserver = new MutationObserver(notify);
+        sidebarObserver.observe(readySidebar, { childList: true, subtree: true });
+        bodyObserver?.disconnect();
+        bodyObserver = null;
+        notify();
+      });
+      bodyObserver.observe(document.body, { childList: true, subtree: true });
+    }
+    let mirrorObserver = null;
+    const mirror = getMainMirrorDrawer();
+    if (mirror) {
+      mirrorObserver = new MutationObserver(notify);
+      mirrorObserver.observe(mirror, {
+        attributes: true,
+        attributeFilter: ["class"],
+        subtree: true
+      });
+    }
+    const tabs = liveDrawerTabs();
+    if (tabs.length > 0) {
+      notify();
+    }
+    const dispose = () => {
+      disposed = true;
+      _worldNotifies.delete(notify);
+      unreg1();
+      unreg2();
+      sidebarObserver?.disconnect();
+      bodyObserver?.disconnect();
+      mirrorObserver?.disconnect();
+    };
+    this._dispose = dispose;
+    return dispose;
+  }
+}
+var DEFAULT_WIDTH = 420, GHOST_FACADE_GRACE_MS = 1e4, _facadeMissingSince, _ghostRetryTimers, _worldNotifies;
+var init_implementation = __esm(() => {
+  init_store();
+  init_host_settings();
+  init_assignment();
+  init_active_tab();
+  init_canvas_hidden();
+  init_secondary();
+  init_secondary_drawer();
+  init_buttons();
+  init_dispatch();
+  init_desktop_widths();
+  init_host_navigation();
+  init_drawer_observer();
+  init_identity();
+  init_main_mirror_drawer();
+  init_secondary();
+  init_live_tab_order();
+  init_styles();
+  init_main_persist();
+  init_log();
+  init_ghost_presentation();
+  _facadeMissingSince = new Map;
+  _ghostRetryTimers = new Map;
+  _worldNotifies = new Set;
 });
 
 // src/os/drawer-command.ts
@@ -6897,40 +7392,286 @@ var init_actions = __esm(() => {
   init_log();
 });
 
-// src/tabs/ghost-presentation.ts
-function isGhostPresentationPending(key) {
-  return _pendingKeys.has(key);
+// src/sidebar/host-drawer-sync.ts
+function canvasOwnsDrawers() {
+  return mainShellOwnsPrimarySurface();
 }
-function getGhostPresentationPendingKeys() {
-  return Array.from(_pendingKeys);
+function anyCanvasDrawerOpen() {
+  return isCanvasMainOpen() || isSecondarySidebarOpen();
 }
-function onGhostPresentationChanged(listener) {
-  _listeners.add(listener);
-  return () => _listeners.delete(listener);
-}
-function setGhostPresentationPending(key, pending) {
-  const changed = pending ? !_pendingKeys.has(key) : _pendingKeys.has(key);
-  if (!changed)
+function reconcileHostDrawerOpen() {
+  if (!canvasOwnsDrawers())
     return;
-  if (pending)
-    _pendingKeys.add(key);
-  else
-    _pendingKeys.delete(key);
-  for (const listener of Array.from(_listeners)) {
-    try {
-      listener(key, pending);
-    } catch {}
+  const api = findHostStoreApi();
+  const state = api?.getState?.();
+  if (!api?.setState || typeof state?.drawerOpen !== "boolean")
+    return;
+  const want = anyCanvasDrawerOpen();
+  if (state.drawerOpen === want)
+    return;
+  dlog(`[host-drawer-sync] host drawerOpen ${state.drawerOpen} -> ${want}`);
+  api.setState({ drawerOpen: want });
+}
+function sideOfLiveTab(liveId) {
+  const host = getHost(), model = getModel();
+  const key = host?.findKey(liveId);
+  if (!key || !model)
+    return null;
+  return { key, side: model.secondary.includes(key) ? "secondary" : "primary" };
+}
+function closeSide(side) {
+  const generation = currentLifecycleGeneration();
+  return dispatchBatch([{ t: "setDrawer", side, open: false }]).then(() => {
+    if (!isLifecycleCurrent(generation))
+      return;
+    if (isOsModeEnabled() && commandDrawerOpen(side, false))
+      return;
+    if (side === "primary")
+      closeCanvasMainDrawer();
+    else
+      closeSecondarySidebar();
+  });
+}
+async function routeExplicitOpen(tab) {
+  if (!canvasOwnsDrawers())
+    return;
+  const generation = currentLifecycleGeneration();
+  const target = typeof tab === "string" && tab ? sideOfLiveTab(tab) : null;
+  if (typeof tab === "string" && tab && !target) {
+    dlog(`[host-drawer-sync] open "${tab}": no Canvas tab, ignored`);
+    reconcileHostDrawerOpen();
+    return;
+  }
+  if (target) {
+    if (isOsModeEnabled()) {
+      const actions = await Promise.resolve().then(() => (init_actions(), {}));
+      if (!isLifecycleCurrent(generation))
+        return;
+      await openWindowInOwningDrawerByLiveId(tab);
+      return;
+    }
+    await dispatchBatch([{ t: "activate", key: target.key, side: target.side }, { t: "setDrawer", side: target.side, open: true }]);
+    if (!isLifecycleCurrent(generation))
+      return;
+    await getHost()?.activate(target.side, tab);
+    if (!isLifecycleCurrent(generation))
+      return;
+    if (target.side === "primary")
+      openCanvasMainDrawer();
+    else
+      openSecondarySidebar();
+    return;
+  }
+  await dispatchBatch([{ t: "setDrawer", side: "primary", open: true }]);
+  if (!isLifecycleCurrent(generation))
+    return;
+  if (!(isOsModeEnabled() && commandDrawerOpen("primary", true)))
+    openCanvasMainDrawer();
+}
+async function routeExplicitClose() {
+  if (!canvasOwnsDrawers())
+    return;
+  const tab = findHostStoreApi()?.getState?.()?.drawerTab;
+  const target = typeof tab === "string" && tab ? sideOfLiveTab(tab) : null;
+  const open = (side) => side === "primary" ? isCanvasMainOpen() : isSecondarySidebarOpen();
+  const side = target && open(target.side) ? target.side : isCanvasMainOpen() ? "primary" : isSecondarySidebarOpen() ? "secondary" : null;
+  if (side)
+    await closeSide(side);
+  reconcileHostDrawerOpen();
+}
+function injectStyles2() {
+  if (document.getElementById(STYLE_ID2))
+    return;
+  const style = document.createElement("style");
+  style.id = STYLE_ID2;
+  style.textContent = `
+    html.${CANVAS_MAIN_ACTIVE_CLASS} [data-app-root] {
+      --chat-drawer-left: var(${CONTENT_INSET_L_VAR}, 0px) !important;
+      --chat-drawer-right: var(${CONTENT_INSET_R_VAR}, 0px) !important;
+    }
+  `;
+  document.head.appendChild(style);
+}
+function startHostDrawerSync() {
+  if (typeof document === "undefined" || typeof MutationObserver === "undefined")
+    return () => {};
+  const generation = currentLifecycleGeneration();
+  injectStyles2();
+  let scheduled = false;
+  const schedule = () => {
+    if (scheduled)
+      return;
+    scheduled = true;
+    queueMicrotask(() => {
+      scheduled = false;
+      if (isLifecycleCurrent(generation))
+        reconcileHostDrawerOpen();
+    });
+  };
+  const observer = new MutationObserver(schedule);
+  observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+  if (document.body)
+    observer.observe(document.body, { attributes: true, attributeFilter: ["data-drawer-open"], subtree: true });
+  schedule();
+  return () => {
+    observer.disconnect();
+    document.getElementById(STYLE_ID2)?.remove();
+  };
+}
+var STYLE_ID2 = "canvas-host-drawer-sync";
+var init_host_drawer_sync = __esm(() => {
+  init_store();
+  init_styles();
+  init_main_mirror_drawer();
+  init_secondary();
+  init_implementation();
+  init_dispatch();
+  init_state();
+  init_reflow();
+  init_log();
+});
+
+// src/tabs/host-navigation.ts
+function leaveNativeFolderBrowser() {
+  const layout = getHostDrawerSettings()?.layout;
+  if (!Array.isArray(layout))
+    return;
+  const ids = new Set(layout.filter((item) => item?.type === "folder").map((item) => item.id));
+  const sidebar = getMainSidebar();
+  if (!sidebar)
+    return;
+  let fiber = getFiberFromElement(sidebar);
+  while (fiber) {
+    let hook = fiber.memoizedState;
+    for (let i = 0;hook && i < 60; i++, hook = hook.next) {
+      if (typeof hook.memoizedState === "string" && ids.has(hook.memoizedState) && typeof hook.queue?.dispatch === "function")
+        hook.queue.dispatch(null);
+    }
+    fiber = fiber.return;
   }
 }
-function clearGhostPresentationPending() {
-  for (const key of Array.from(_pendingKeys)) {
-    setGhostPresentationPending(key, false);
+function canonicalHostTabId(id) {
+  return id === "ooc" || id === "feedback" ? "council" : id;
+}
+function hostDrawerTab() {
+  const tab = findHostStoreApi()?.getState?.()?.drawerTab;
+  return typeof tab === "string" && tab ? tab : null;
+}
+function hostHasTab(id) {
+  const tab = hostDrawerTab();
+  return tab != null && canonicalHostTabId(tab) === canonicalHostTabId(id);
+}
+function navigateHostTab(id, suppliedButton) {
+  internalNavigation++;
+  try {
+    preloadHostDrawerTab(id, suppliedButton ?? null);
+    leaveNativeFolderBrowser();
+    const button = suppliedButton ?? findMainTabButton(id);
+    const visible = !!button && button.getAttribute("aria-hidden") !== "true";
+    if (visible)
+      button.click();
+    if (hostHasTab(id))
+      return true;
+    if (visible) {
+      dlog(`[tabmove] host click did not select ${id} (drawerTab=${hostDrawerTab() ?? "none"}); setDrawerTab`);
+      return callHostStoreAction("setDrawerTab", id);
+    }
+    return callHostStoreAction("openDrawer", id);
+  } finally {
+    internalNavigation--;
   }
 }
-var _pendingKeys, _listeners;
-var init_ghost_presentation = __esm(() => {
-  _pendingKeys = new Set;
-  _listeners = new Set;
+function observeExplicitHostNavigation() {
+  const api = findHostStoreApi(), original = api?.getState?.()?.openDrawer;
+  if (!api?.setState || typeof original !== "function")
+    return () => {};
+  const generation = currentLifecycleGeneration();
+  const wrapped = function(...args) {
+    const ev = typeof window !== "undefined" ? window.event : undefined;
+    const synthetic = !!ev && ev.isTrusted === false;
+    if (!internalNavigation && !synthetic && isLifecycleCurrent(generation) && typeof args[0] === "string") {
+      const key = getHost()?.findKey(args[0]), model = getModel();
+      if (key && model) {
+        const side = model.secondary.includes(key) ? "secondary" : "primary";
+        if (model.folderBrowser?.[side])
+          dispatch({ t: "activate", key, side });
+      }
+    }
+    const result = original.apply(this, args);
+    if (!internalNavigation && !synthetic && isLifecycleCurrent(generation)) {
+      const tab = args[0];
+      Promise.resolve().then(() => (init_host_drawer_sync(), {})).then((m) => {
+        if (isLifecycleCurrent(generation))
+          return routeExplicitOpen(tab);
+      }).catch(() => {});
+    }
+    return result;
+  };
+  const originalClose = api.getState?.()?.closeDrawer;
+  const wrappedClose = function(...args) {
+    const ev = typeof window !== "undefined" ? window.event : undefined;
+    const synthetic = !!ev && ev.isTrusted === false;
+    const result = typeof originalClose === "function" ? originalClose.apply(this, args) : undefined;
+    if (!internalNavigation && !synthetic && isLifecycleCurrent(generation)) {
+      Promise.resolve().then(() => (init_host_drawer_sync(), {})).then((m) => {
+        if (isLifecycleCurrent(generation))
+          return routeExplicitClose();
+      }).catch(() => {});
+    }
+    return result;
+  };
+  const originalModal = api.getState?.()?.openModal;
+  const wrappedModal = function(...args) {
+    if (args[0] === "configureTabs" && isLifecycleCurrent(generation)) {
+      Promise.resolve().then(() => (init_configure_modal(), {})).then((module) => {
+        if (isLifecycleCurrent(generation))
+          openConfigureTabsModal();
+      });
+      return;
+    }
+    if (typeof originalModal === "function")
+      return originalModal.apply(this, args);
+  };
+  api.setState({
+    openDrawer: wrapped,
+    ...typeof originalClose === "function" ? { closeDrawer: wrappedClose } : {},
+    ...typeof originalModal === "function" ? { openModal: wrappedModal } : {}
+  });
+  return () => {
+    if (api.getState?.()?.openDrawer === wrapped)
+      api.setState?.({ openDrawer: original });
+    if (api.getState?.()?.closeDrawer === wrappedClose)
+      api.setState?.({ closeDrawer: originalClose });
+    if (api.getState?.()?.openModal === wrappedModal)
+      api.setState?.({ openModal: originalModal });
+  };
+}
+var internalNavigation = 0;
+var init_host_navigation = __esm(() => {
+  init_store();
+  init_log();
+  init_host_settings();
+  init_fiber();
+  init_dispatch();
+  init_buttons();
+  init_host_preload();
+});
+
+// src/os/start-strip-top-gate.ts
+function isStartAtStripTopGate() {
+  try {
+    if (!getSettings().startButtonAtStripTop)
+      return false;
+    if (isHorizontalStrip())
+      return false;
+    return !isMobileViewport();
+  } catch {
+    return !!getSettings().startButtonAtStripTop && getSettings().drawerLocation === "sides";
+  }
+}
+var init_start_strip_top_gate = __esm(() => {
+  init_state();
+  init_mobile_exclusion();
 });
 
 // src/sidebar/chrome-sides.ts
@@ -7069,7 +7810,7 @@ function removeEmptySecondaryDocks() {
 }
 function applyOptionsButtonLocation(resolved) {
   try {
-    injectStyles(STYLE_ID2, SETTINGS_DOCK_CSS);
+    injectStyles(STYLE_ID3, SETTINGS_DOCK_CSS);
   } catch (err) {
     dwarn("[settings-dock] style injection failed:", err);
   }
@@ -7093,10 +7834,10 @@ function teardownSettingsDock() {
   }
   refreshMainDockEmptyState();
   try {
-    document.getElementById(STYLE_ID2)?.remove();
+    document.getElementById(STYLE_ID3)?.remove();
   } catch {}
 }
-var STYLE_ID2 = "sidebar-ux-settings-dock-styles", TAB_LIST_BOTTOM_CLASS = "sidebar-ux-tab-list-bottom", GEAR_ATTR = "data-canvas-settings-gear", GEAR_HIDDEN_CLASS = "sidebar-ux-options-hidden", DOCK_EMPTY_CLASS = "sidebar-ux-dock-empty", START_ATTR = "data-canvas-os-start", FALLBACK_GEAR_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>', SETTINGS_DOCK_CSS;
+var STYLE_ID3 = "sidebar-ux-settings-dock-styles", TAB_LIST_BOTTOM_CLASS = "sidebar-ux-tab-list-bottom", GEAR_ATTR = "data-canvas-settings-gear", GEAR_HIDDEN_CLASS = "sidebar-ux-options-hidden", DOCK_EMPTY_CLASS = "sidebar-ux-dock-empty", START_ATTR = "data-canvas-os-start", FALLBACK_GEAR_SVG = '<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>', SETTINGS_DOCK_CSS;
 var init_settings_dock = __esm(() => {
   init_log();
   init_main_mirror_drawer();
@@ -7970,7 +8711,7 @@ function isVerticalSidesStrip(button) {
   }
   const wrapper = anyBtn.closest?.(".sidebar-ux-secondary-wrapper");
   if (wrapper) {
-    if (wrapper === getSecondaryWrapper())
+    if (wrapper === getSecondaryWrapper2())
       return true;
   }
   const main = getMainWrapper();
@@ -7984,7 +8725,7 @@ function isVerticalSidesStrip(button) {
 }
 function drawerScreenSide(side) {
   if (side === "secondary") {
-    if (!isSecondarySidebarOpen() || !getSecondaryWrapper())
+    if (!isSecondarySidebarOpen() || !getSecondaryWrapper2())
       return null;
     return getMainDrawerSide() === "left" ? "right" : "left";
   }
@@ -9446,7 +10187,7 @@ function hostMainDrawerDomState() {
   }
 }
 function tryDomPlaceRoot(tabId, root) {
-  const secondaryContent = _testSecondaryContent ?? getSecondaryWrapper()?.querySelector(".sidebar-ux-panel-content");
+  const secondaryContent = _testSecondaryContent ?? getSecondaryWrapper2()?.querySelector(".sidebar-ux-panel-content");
   if (!secondaryContent) {
     dwarn(`[tabmove] cannot DOM-place "${tabId}" — secondary .sidebar-ux-panel-content missing`);
     return false;
@@ -9568,7 +10309,7 @@ function watchForContainerPass3Reset(bridge, tabId, builtInRoot, afterLoc) {
   queueMicrotask(() => {
     try {
       const microLoc = bridge.ui.getTabLocation?.(tabId) ?? null;
-      const microContainer = getSecondaryWrapper()?.querySelector(".sidebar-ux-panel-content");
+      const microContainer = getSecondaryWrapper2()?.querySelector(".sidebar-ux-panel-content");
       const rootInContainer = typeof microContainer?.contains === "function" ? microContainer.contains(builtInRoot) : false;
       if (afterLoc?.kind === "container" && microLoc?.kind === "main-drawer") {
         dwarn(`[tabmove] PASS 3 RESET DETECTED: tabLocations["${tabId}"] was set to ${JSON.stringify(afterLoc)} but ContainerTabContent Pass 3 reset it to main-drawer because the target container is missing from Lumiverse's containers store. Fix: ensure the secondary drawer's panel content element is registered via bridge.containers.registerContainer BEFORE ` + `the move. (See secondary.tsx — the call exists but may be failing silently.)`);
@@ -9607,7 +10348,7 @@ function initSecondaryDrawer(_ctx) {
       if (_restoringFromLayout)
         return;
       deleteTabAssignment(tabId);
-      removeSecondaryTabButton(tabId);
+      removeSecondaryTabButton2(tabId);
       if (_activeTabId === tabId) {
         _activeTabId = null;
         _state2 = getTabAssignments().size > 0 ? "open" : "closed";
@@ -9633,7 +10374,7 @@ async function finalizeAssignToSecondary(opts) {
     showAndPersist = true,
     facadeKey
   } = opts;
-  addSecondaryTabButton({
+  addSecondaryTabButton2({
     id: resolvedId,
     title,
     root,
@@ -9644,7 +10385,7 @@ async function finalizeAssignToSecondary(opts) {
   updateDrawerTabVisibility();
   if (wireAssignment) {
     setTabAssignment(resolvedId, "secondary");
-    hideMainTabButton(resolvedId);
+    hideMainTabButton2(resolvedId);
   }
   dlog("[SecondaryDrawer] finalize open-gate", {
     resolvedId,
@@ -9672,7 +10413,7 @@ async function finalizeAssignToSecondary(opts) {
   } else {
     dlog("[SecondaryDrawer] finalize open-gate:BRANCH none", { resolvedId });
   }
-  const headerTitle = getSecondaryWrapper()?.querySelector(".sidebar-ux-panel-title");
+  const headerTitle = getSecondaryWrapper2()?.querySelector(".sidebar-ux-panel-title");
   if (headerTitle && !deferActivation) {
     headerTitle.textContent = title;
   }
@@ -9933,7 +10674,7 @@ async function mountExtensionRootFromMain(args) {
   return null;
 }
 function scheduleFailedExtensionPlacementRollback(resolvedId, facadeKey) {
-  showMainTabButton(resolvedId);
+  showMainTabButton2(resolvedId);
   if (_restoringFromLayout) {
     dlog("[SecondaryDrawer] retaining rootless extension assignment during layout restore", {
       resolvedId
@@ -9968,12 +10709,12 @@ async function assignExtensionTabToSecondary(ctx) {
     await openSecondarySidebar();
     _state2 = "open";
   }
-  const secondaryContent = getSecondaryWrapper()?.querySelector(".sidebar-ux-panel-content") ?? null;
+  const secondaryContent = getSecondaryWrapper2()?.querySelector(".sidebar-ux-panel-content") ?? null;
   const bareId = resolvedId.includes(":") ? resolvedId.replace(/:\d+$/, "").split(":").pop() ?? resolvedId : resolvedId;
   const existingRoot = secondaryContent?.querySelector(`[data-canvas-moved="${CSS.escape(resolvedId)}"]`) ?? secondaryContent?.querySelector(`[data-canvas-moved="${CSS.escape(bareId)}"]`);
   if (existingRoot) {
     const storeTabForButton = findStoreTab(resolvedId) || findStoreTab(tabId) || findStoreTab(tab.title);
-    hideMainTabButton(resolvedId);
+    hideMainTabButton2(resolvedId);
     await finalizeAssignToSecondary({
       resolvedId,
       title: tab.title || storeTabForButton?.title || resolvedId,
@@ -9988,7 +10729,7 @@ async function assignExtensionTabToSecondary(ctx) {
     });
     return;
   }
-  const secondaryWrapper = getSecondaryWrapper();
+  const secondaryWrapper = getSecondaryWrapper2();
   const secondaryContentMain = secondaryWrapper?.querySelector(".sidebar-ux-panel-content");
   const storeTab = findStoreTab(resolvedId) || findStoreTab(tabId) || findStoreTab(tab.title);
   if (!secondaryContentMain) {
@@ -10034,7 +10775,7 @@ async function assignExtensionTabToSecondary(ctx) {
   const currentSide = getTabSidebar(facadeKey);
   const movedBackDuringMount = assignmentSideAtStart === "secondary" && currentSide !== "secondary";
   if (movedBackDuringMount || !currentMainButton?.isConnected) {
-    showMainTabButton(resolvedId);
+    showMainTabButton2(resolvedId);
     dlog("[SecondaryDrawer] extension mount placement cancelled after host activation", JSON.stringify({
       resolvedId,
       initialSide: assignmentSideAtStart,
@@ -10090,7 +10831,7 @@ async function assignExtensionTabToSecondary(ctx) {
     }
   }
   setTabAssignment(resolvedId, "secondary");
-  hideMainTabButton(resolvedId);
+  hideMainTabButton2(resolvedId);
   await finalizeAssignToSecondary({
     resolvedId,
     title: tab.title || storeTab?.title || resolvedId,
@@ -10107,7 +10848,7 @@ async function assignExtensionTabToSecondary(ctx) {
 }
 async function assignBuiltInTabToSecondary(ctx) {
   const { tabId, tab, resolvedId, facadeKey, deferActivation } = ctx;
-  const secondaryWrapper = getSecondaryWrapper();
+  const secondaryWrapper = getSecondaryWrapper2();
   const secondaryContent = secondaryWrapper?.querySelector(".sidebar-ux-panel-content");
   const storeTab = findStoreTab(resolvedId) || findStoreTab(tabId) || findStoreTab(tab.title);
   const wSpindle = getHostBridge();
@@ -10310,7 +11051,7 @@ async function unassignFromSecondary(tabId) {
     bridgeRoot = undefined;
   }
   const isBuiltIn = bridgeRoot != null || !!(bridgeUi?.getBuiltInTabTitle?.(tabId) || (resolvedShowId !== tabId ? bridgeUi?.getBuiltInTabTitle?.(resolvedShowId) : undefined));
-  const _secondaryContentForUnassign = getSecondaryWrapper()?.querySelector(".sidebar-ux-panel-content");
+  const _secondaryContentForUnassign = getSecondaryWrapper2()?.querySelector(".sidebar-ux-panel-content");
   let _movedRoot = null;
   if (_secondaryContentForUnassign) {
     const idsToTry = resolvedShowId !== tabId ? [resolvedShowId, tabId] : [resolvedShowId];
@@ -10403,14 +11144,14 @@ async function unassignFromSecondary(tabId) {
   if (resolvedShowId !== tabId) {
     deleteTabAssignment(resolvedShowId);
   }
-  removeSecondaryTabButton(tabId);
+  removeSecondaryTabButton2(tabId);
   const activeId = getActiveSecondaryTabId();
   if (activeId === tabId || activeId === resolvedShowId) {
     _activeTabId = null;
     setActiveSecondaryTabId(null);
     clearSecondaryTabButtonActive();
   }
-  showMainTabButton(resolvedShowId);
+  showMainTabButton2(resolvedShowId);
   try {
     const m = await Promise.resolve().then(() => (init_main_tab_pin(), {}));
     reconcileMainTabListPin();
@@ -10604,7 +11345,7 @@ async function commitDraftToOwnedModel(draft, activeAtGestureStart, opts) {
         await Promise.resolve().then(() => init_buttons());
         await Promise.resolve().then(() => init_secondary());
         const missing = missingSecondaryButtonKeys(model, desiredSide, (key) => host.resolve(key), (liveId) => {
-          const content = getSecondaryWrapper()?.querySelector(".sidebar-ux-panel-content");
+          const content = getSecondaryWrapper2()?.querySelector(".sidebar-ux-panel-content");
           return !!content?.querySelector(`[data-canvas-moved="${cssEscape3(liveId)}"]`);
         });
         if (missing.length > 0) {
@@ -10647,11 +11388,11 @@ async function commitDraftToOwnedModel(draft, activeAtGestureStart, opts) {
           placed.push(move);
           if (move.to === "secondary") {
             await assignToSecondary(id, { facadeKey: move.key, openOnClosed: false, setActiveWhenReady: false });
-            if (!getSecondaryWrapper()?.querySelector(`[data-canvas-moved="${cssEscape3(id)}"]`))
+            if (!getSecondaryWrapper2()?.querySelector(`[data-canvas-moved="${cssEscape3(id)}"]`))
               throw new Error(`Could not place ${id} in the second drawer.`);
           } else {
             await unassignFromSecondary(id);
-            if (getSecondaryWrapper()?.querySelector(`[data-canvas-moved="${cssEscape3(id)}"]`))
+            if (getSecondaryWrapper2()?.querySelector(`[data-canvas-moved="${cssEscape3(id)}"]`))
               throw new Error(`Could not return ${id} to the main drawer.`);
           }
         }
@@ -10723,7 +11464,7 @@ async function commitDraftToOwnedModel(draft, activeAtGestureStart, opts) {
                 if (isExtensionKey(move.key)) {
                   await Promise.resolve().then(() => init_secondary());
                   await Promise.resolve().then(() => init_buttons());
-                  const content = getSecondaryWrapper()?.querySelector(".sidebar-ux-panel-content");
+                  const content = getSecondaryWrapper2()?.querySelector(".sidebar-ux-panel-content");
                   const rootPresent = !!content?.querySelector(`[data-canvas-moved="${cssEscape3(liveId)}"]`);
                   if (!rootPresent) {
                     failed.push(move.key);
@@ -10846,54 +11587,6 @@ var init_owned_commit = __esm(() => {
   init_dispatch();
   init_log();
   init_mode_transition();
-});
-
-// src/tabs/live-tab-order.ts
-function readVisibleTabIdsFromList(list) {
-  if (!list)
-    return [];
-  const out = [];
-  for (const el of Array.from(list.querySelectorAll('button[data-tab-id], button.sidebar-ux-main-tab-mirror-btn, button[class*="tabBtnExtension"]'))) {
-    if (isSettingsButton(el))
-      continue;
-    if (el.style?.display === "none" || el.getAttribute("aria-hidden") === "true" || el.hasAttribute?.("data-canvas-folder-member"))
-      continue;
-    const hasAttr = el.getAttribute("data-tab-id") !== null;
-    const id = buttonTabId(el);
-    if (id) {
-      if (!hasAttr && !_titleResolvedLogged.has(id)) {
-        _titleResolvedLogged.add(id);
-        dlog("[live-order] no data-tab-id button counted via title fallback", {
-          id,
-          title: el.getAttribute("title") || el.getAttribute("aria-label") || null,
-          cls: String(el.className || ""),
-          parentCls: el.parentElement ? String(el.parentElement.className || "") : null
-        });
-      }
-      out.push(id);
-    }
-  }
-  return out;
-}
-function readLivePrimaryTabIds() {
-  const mirrorMain = document.querySelector(".sidebar-ux-main-tab-list-mirror .sidebar-ux-tab-list-main");
-  if (mirrorMain)
-    return readVisibleTabIdsFromList(mirrorMain);
-  const sidebar = getMainSidebar();
-  if (!sidebar)
-    return [];
-  const tabList = sidebar.querySelector('[class*="tabListWrap"] > [class*="tabList"]') || sidebar.querySelector('[class*="tabList"]');
-  return readVisibleTabIdsFromList(tabList);
-}
-function readLiveSecondaryTabIds() {
-  return readVisibleTabIdsFromList(getSecondaryTabList());
-}
-var _titleResolvedLogged;
-var init_live_tab_order = __esm(() => {
-  init_buttons();
-  init_secondary();
-  init_log();
-  _titleResolvedLogged = new Set;
 });
 
 // src/tabs/adopt-host-hidden.ts
@@ -12427,7 +13120,7 @@ function getReorderParent(btn) {
 }
 function getDropContainers() {
   const containers = [];
-  if (getSecondaryWrapper()) {
+  if (getSecondaryWrapper2()) {
     const secList = getSecondaryTabList();
     if (secList)
       containers.push({ el: secList, secondary: true, axis: containerAxis(secList) });
@@ -13083,7 +13776,7 @@ function startDrag(btn, pointerEvent) {
         let secondaryChrome = { neighborBtn: null };
         if (crossList && !capturedFromSecondary) {
           moveChrome = await captureMainMirrorMoveChrome(capturedTabId, "secondary");
-          hideMainTabButton(capturedTabId);
+          hideMainTabButton2(capturedTabId);
         } else if (crossList && capturedFromSecondary) {
           secondaryChrome = await captureSecondaryNeighborForMove(capturedTabId);
         }
@@ -13104,7 +13797,7 @@ function startDrag(btn, pointerEvent) {
           }
         } else if (!ok) {
           if (crossList && !capturedFromSecondary) {
-            showMainTabButton(capturedTabId);
+            showMainTabButton2(capturedTabId);
             try {
               const mp = await Promise.resolve().then(() => (init_main_tab_pin(), {}));
               reconcileMainTabListPin?.();
@@ -13493,11 +14186,11 @@ function applyLocationPresentation(loc) {
   }
   root.style?.setProperty?.(STRIP_HEIGHT_VAR, `${STRIP_HEIGHT_PX}px`);
   const edge = stripEdgeFor(loc);
-  applyWrapperStripEdge(getSecondaryWrapper(), edge);
+  applyWrapperStripEdge(getSecondaryWrapper2(), edge);
   applyWrapperStripEdge(getMainMirrorWrapper(), edge);
 }
 function hideHandles() {
-  const secondary = getSecondaryWrapper()?.querySelector?.(".sidebar-ux-drawer-tab");
+  const secondary = getSecondaryWrapper2()?.querySelector?.(".sidebar-ux-drawer-tab");
   if (secondary?.style)
     secondary.style.display = "none";
   const main = getMainMirrorWrapper()?.querySelector?.(".sidebar-ux-drawer-tab");
@@ -13614,7 +14307,7 @@ function clearDrawerLocation() {
   root.classList?.remove?.(LOCATION_CLASS_TOP);
   root.classList?.remove?.(LOCATION_CLASS_BOTTOM);
   root.style?.removeProperty?.(STRIP_HEIGHT_VAR);
-  applyWrapperStripEdge(getSecondaryWrapper(), null);
+  applyWrapperStripEdge(getSecondaryWrapper2(), null);
   applyWrapperStripEdge(getMainMirrorWrapper(), null);
 }
 var _pending = false, _dirty = false, _locGen = 0, _lastKey = null, _unsubModel = null, _presenceRaf = null;
@@ -13645,7 +14338,7 @@ function isMobileViewportLocal2() {
   }
 }
 function injectDialogStyles() {
-  injectStyles(STYLE_ID3, `
+  injectStyles(STYLE_ID4, `
     #${HOST_ID} {
       position: fixed;
       inset: 0;
@@ -14118,7 +14811,7 @@ async function runSecondDrawerSwitch(target, opts) {
     await withModeSwitchBarrier(() => finishDisable());
   }
 }
-var HOST_ID = "canvas-mode-switch-dialog", STYLE_ID3 = "canvas-mode-switch-dialog-styles", _dialogHost = null, _dialogKeydown = null, _dirtyGuard = null;
+var HOST_ID = "canvas-mode-switch-dialog", STYLE_ID4 = "canvas-mode-switch-dialog-styles", _dialogHost = null, _dialogKeydown = null, _dirtyGuard = null;
 var init_second_drawer_mode = __esm(() => {
   init_state();
   init_os_mode();
@@ -17358,6 +18051,7 @@ function mountFolders() {
     });
   };
   const stopNavigation = observeExplicitHostNavigation();
+  const stopHostDrawerSync = startHostDrawerSync();
   const stopDrag = installOrganizationDrag();
   stop?.();
   stop = onModelChanged(schedule);
@@ -17374,6 +18068,7 @@ function mountFolders() {
   watch();
   return () => {
     stopNavigation();
+    stopHostDrawerSync();
     stopDrag();
     stop?.();
     stop = null;
@@ -17456,13 +18151,14 @@ var init_folder_ui = __esm(() => {
   init_ghost_presentation();
   init_folder_icons();
   init_host_navigation();
+  init_host_drawer_sync();
   init_organization_drag();
   observed = new WeakSet;
   signatures = new WeakMap;
 });
 
 // src/tabs/buttons.ts
-function hideMainTabButton(tabId) {
+function hideMainTabButton2(tabId) {
   if (_hideMainTabButtonOverride) {
     _hideMainTabButtonOverride(tabId);
     return;
@@ -17471,7 +18167,7 @@ function hideMainTabButton(tabId) {
   if (btn)
     btn.style.display = "none";
 }
-function showMainTabButton(tabId) {
+function showMainTabButton2(tabId) {
   if (_showMainTabButtonOverride) {
     _showMainTabButtonOverride(tabId);
     return;
@@ -17633,7 +18329,7 @@ function isOwnedSecondaryTabButton(el) {
   }
   return true;
 }
-function addSecondaryTabButton(tab) {
+function addSecondaryTabButton2(tab) {
   const tabList = getSecondaryTabList();
   if (!tabList)
     return;
@@ -17758,9 +18454,9 @@ function addSecondaryTabButton(tab) {
   }
   Promise.resolve().then(() => (init_tab_position(), {})).then((m) => reconcileTabListPin());
 }
-function removeSecondaryTabButton(tabId) {
+function removeSecondaryTabButton2(tabId) {
   const sel = `[data-tab-id="${cssEscape3(tabId)}"]`;
-  const btn = getSecondaryTabList()?.querySelector(sel) ?? getSecondaryWrapper()?.querySelector(sel);
+  const btn = getSecondaryTabList()?.querySelector(sel) ?? getSecondaryWrapper2()?.querySelector(sel);
   btn?.remove();
   if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
     for (const el of Array.from(document.querySelectorAll(`.sidebar-ux-tab-list-main ${sel}`))) {
@@ -17911,7 +18607,7 @@ function _isMobileViewport() {
   return window.matchMedia("(max-width: 600px)").matches;
 }
 function updateDrawerTabVisibility() {
-  const drawerTab = getSecondaryWrapper()?.querySelector(".sidebar-ux-drawer-tab");
+  const drawerTab = getSecondaryWrapper2()?.querySelector(".sidebar-ux-drawer-tab");
   if (!drawerTab)
     return;
   const hasSecondaryTabs = [...getTabAssignments()].some(([, s]) => s === "secondary");
@@ -17939,7 +18635,7 @@ function clearSecondaryTabButtonActive() {
 }
 function showSecondaryTab(tabId, opts) {
   setActiveSecondaryTabId(tabId, opts);
-  const secondaryContent = getSecondaryWrapper()?.querySelector(".sidebar-ux-panel-content");
+  const secondaryContent = getSecondaryWrapper2()?.querySelector(".sidebar-ux-panel-content");
   const movedRoots = secondaryContent ? Array.from(secondaryContent.querySelectorAll("[data-canvas-moved]")) : [];
   let activeTitle = findMainTabButton(tabId)?.getAttribute("title") || "";
   for (const root of movedRoots) {
@@ -17954,7 +18650,7 @@ function showSecondaryTab(tabId, opts) {
     }
   }
   if (activeTitle) {
-    const title = getSecondaryWrapper()?.querySelector(".sidebar-ux-panel-title");
+    const title = getSecondaryWrapper2()?.querySelector(".sidebar-ux-panel-title");
     if (title)
       title.textContent = activeTitle;
   }
@@ -18160,7 +18856,7 @@ function syncDrawerTabSettings() {
   });
 }
 function _runSyncDrawerTabSettings() {
-  const drawerTab = getSecondaryWrapper()?.querySelector(".sidebar-ux-drawer-tab");
+  const drawerTab = getSecondaryWrapper2()?.querySelector(".sidebar-ux-drawer-tab");
   const mainMirrorWrapperEarly = getMainMirrorWrapper();
   if (!drawerTab && !mainMirrorWrapperEarly)
     return;
@@ -18235,7 +18931,7 @@ function _runSyncDrawerTabSettings() {
     names.forEach((name, i) => wrapper.style.setProperty(`--sidebar-ux-drawer-tab-${name}`, values[i]));
   };
   const mainMirrorWrapper = getMainMirrorWrapper();
-  stamp(getSecondaryWrapper());
+  stamp(getSecondaryWrapper2());
   stamp(mainMirrorWrapper);
   _lastWrittenDrawerTabVars = newVars;
   const mainParent = mainDrawerTab.parentElement;
@@ -20623,7 +21319,7 @@ async function placementFirstMoveByLiveId(liveId, target) {
       await assignToSecondary(liveId, facadeKey ? { facadeKey } : undefined);
       if (facadeKey && isExtensionKey(facadeKey)) {
         await Promise.resolve().then(() => init_secondary());
-        const content = getSecondaryWrapper()?.querySelector(".sidebar-ux-panel-content");
+        const content = getSecondaryWrapper2()?.querySelector(".sidebar-ux-panel-content");
         const rootPresent = !!content?.querySelector(`[data-canvas-moved="${CSS.escape(liveId)}"]`);
         if (!rootPresent) {
           dwarn("[tabmove] extension placement returned without secondary root", {
@@ -20865,7 +21561,7 @@ function beginModeReveal(prev, next) {
   if (_fadeTimer !== null)
     clearTimeout(_fadeTimer);
   _fadeTimer = null;
-  injectStyles(STYLE_ID4, CSS2);
+  injectStyles(STYLE_ID5, CSS2);
   document.documentElement.classList.remove(REVEAL);
   if (!_session) {
     document.documentElement.classList.remove(STRIP_CHANGE);
@@ -21019,10 +21715,10 @@ function cancelModeReveal() {
   _fadeTimer = null;
   if (typeof document !== "undefined") {
     document.documentElement?.classList?.remove(PENDING, REVEAL, STRIP_CHANGE);
-    document.getElementById?.(STYLE_ID4)?.remove();
+    document.getElementById?.(STYLE_ID5)?.remove();
   }
 }
-var STYLE_ID4 = "canvas-mode-reveal-styles", PENDING = "sidebar-ux-mode-switch-pending", REVEAL = "sidebar-ux-mode-switch-reveal", STRIP_CHANGE = "sidebar-ux-mode-switch-strip-change", FADE_MS = 180, MAX_HOLD_MS = 15000, SURFACES, MAIN_STRIP = '.sidebar-ux-tab-list-pin-host[data-pin-owner="main"]', scoped = (classes, selectors) => selectors.map((selector) => `html.${classes} ${selector}`).join(`,
+var STYLE_ID5 = "canvas-mode-reveal-styles", PENDING = "sidebar-ux-mode-switch-pending", REVEAL = "sidebar-ux-mode-switch-reveal", STRIP_CHANGE = "sidebar-ux-mode-switch-strip-change", FADE_MS = 180, MAX_HOLD_MS = 15000, SURFACES, MAIN_STRIP = '.sidebar-ux-tab-list-pin-host[data-pin-owner="main"]', scoped = (classes, selectors) => selectors.map((selector) => `html.${classes} ${selector}`).join(`,
 `), CSS2, pinned = (s) => !!s.taskbarMode && !!s.moveControlsToOuterEdge, _session = null, _fadeTimer = null;
 var init_mode_reveal = __esm(() => {
   init_log();
@@ -21490,7 +22186,7 @@ function mountResizeHandles() {
       }
     }
   }
-  const secondaryWrapper = getSecondaryWrapper();
+  const secondaryWrapper = getSecondaryWrapper2();
   if (secondaryWrapper) {
     const secondaryDrawer = secondaryWrapper.querySelector(".sidebar-ux-drawer");
     if (secondaryDrawer) {
@@ -21533,7 +22229,7 @@ function refreshResizeHandles() {
     const mirrorDrawer = getMainMirrorDrawer();
     mirrorDrawer?.querySelector(".sidebar-ux-resize-handle")?.remove();
   }
-  const secondaryWrapper = getSecondaryWrapper();
+  const secondaryWrapper = getSecondaryWrapper2();
   const secondaryDrawer = secondaryWrapper?.querySelector(".sidebar-ux-drawer");
   const existingSecondary = secondaryDrawer?.querySelector(".sidebar-ux-resize-handle");
   if (getSettings().resizeSidebars) {
@@ -22488,7 +23184,7 @@ function _logDiag(event) {
   if (now - _lastDiagLog < DIAG_THROTTLE_MS)
     return;
   _lastDiagLog = now;
-  dlog(`mobile-exclusion ${event} | innerWidth=${window.innerWidth} ` + `isMobile=${isMobileViewport()} ` + `sidebarOpen=${isSecondarySidebarOpen()} ` + `cssVar=${document.documentElement.style.getPropertyValue(SECONDARY_WIDTH_VAR)} ` + `transform=${getSecondaryWrapper()?.style.transform ?? "null"}`);
+  dlog(`mobile-exclusion ${event} | innerWidth=${window.innerWidth} ` + `isMobile=${isMobileViewport()} ` + `sidebarOpen=${isSecondarySidebarOpen()} ` + `cssVar=${document.documentElement.style.getPropertyValue(SECONDARY_WIDTH_VAR)} ` + `transform=${getSecondaryWrapper2()?.style.transform ?? "null"}`);
 }
 function setMobileOpenClass(which, open) {
   if (!isMobileViewport()) {
@@ -22536,7 +23232,7 @@ function startMobileExclusion(onViewportChange) {
   _mediaQuery3 = window.matchMedia("(max-width: 600px)");
   onViewportChange?.(_mediaQuery3.matches);
   function _updateDrawerWidth() {
-    const wrapper = getSecondaryWrapper();
+    const wrapper = getSecondaryWrapper2();
     if (wrapper)
       cancelWrapperAnimation(wrapper);
     const drawer = wrapper?.querySelector(".sidebar-ux-drawer");
@@ -23358,7 +24054,7 @@ function minimizeButtonHtml() {
   return `<button type="button" aria-label="Minimize" title="Minimize" ${MINIMIZE_ATTR}="1" style="width:32px;height:32px;flex-shrink:0;background:transparent;border:none;border-radius:8px;color:var(--lumiverse-text-muted);cursor:pointer;padding:0;display:flex;align-items:center;justify-content:center;transition:background 0.15s ease, color 0.15s ease;"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14"/></svg></button>`;
 }
 function resolveHeaderSurface(side) {
-  const wrapper = side === "primary" ? getMainMirrorWrapper() : getSecondaryWrapper();
+  const wrapper = side === "primary" ? getMainMirrorWrapper() : getSecondaryWrapper2();
   const header = wrapper?.querySelector(".sidebar-ux-panel-header");
   if (!header || !header.isConnected)
     return null;
@@ -23380,7 +24076,7 @@ function clearTitle(header) {
     title.textContent = "";
 }
 function whenPanelParkingReady(side, apply) {
-  const wrapper = side === "primary" ? getMainMirrorWrapper() : getSecondaryWrapper();
+  const wrapper = side === "primary" ? getMainMirrorWrapper() : getSecondaryWrapper2();
   if (!wrapper) {
     apply();
     return;
@@ -23596,7 +24292,7 @@ var init_panel_chrome = __esm(() => {
 function syncPanelHeaderFromMain2() {
   syncPanelHeaderFromMain(() => _secondaryWrapper);
 }
-function getSecondaryWrapper() {
+function getSecondaryWrapper2() {
   return _secondaryWrapper;
 }
 function getSecondaryDrawer() {
@@ -23693,7 +24389,7 @@ function secondaryTabsToUnassign(modelSecondaryKeys, listLiveIds, findKey) {
   return out;
 }
 function secondaryHasDisplayedRoot() {
-  const content = getSecondaryWrapper()?.querySelector(".sidebar-ux-panel-content");
+  const content = getSecondaryWrapper2()?.querySelector(".sidebar-ux-panel-content");
   return !!content?.querySelector("[data-canvas-moved][data-canvas-active]");
 }
 function mergeReassignOpts(prev, next) {
@@ -24071,7 +24767,7 @@ function tearDownSecondarySidebar() {
             }
           }
         }
-        showMainTabButton(tabId);
+        showMainTabButton2(tabId);
       } catch (err) {
         dwarn(`[tabmove] teardown: restore failed for "${assignedKey}":`, err);
       }
@@ -24179,7 +24875,7 @@ function readPrimaryWidth() {
   }
   return 420;
 }
-function readSecondaryWidth() {
+function readSecondaryWidth2() {
   if (typeof document === "undefined")
     return 420;
   return parseFloat(document.documentElement.style.getPropertyValue(SECONDARY_WIDTH_VAR)) || 420;
@@ -24198,7 +24894,7 @@ function snapshotLayout() {
     },
     secondary: {
       open: isSecondarySidebarOpen(),
-      width: readSecondaryWidth(),
+      width: readSecondaryWidth2(),
       activeTabId: getActiveSecondaryTabId()
     },
     detachedTabs: secondaryAssignments.map(({ key, liveId }) => {
@@ -24732,7 +25428,7 @@ function installDebugEscapeHatch() {
         Promise.resolve().then(() => ({}))
       ]).then(([state, secondary, assignment, bridgeMod]) => {
         const s = getSettings();
-        const wrap = getSecondaryWrapper();
+        const wrap = getSecondaryWrapper2();
         const live = typeof isSecondaryShellLive === "function" ? isSecondaryShellLive() : !!(wrap && wrap.isConnected);
         const regs = getHostBridge()?.containers?.registerContainer;
         const secondaryAssigned = [...getTabAssignments().entries()].filter(([, side]) => side === "secondary").map(([id]) => id);
@@ -25251,7 +25947,7 @@ function renderGhostOverlay(ta, suffix, caretPos) {
   el.replaceChildren(pre, ghost);
 }
 function injectGhostStyles() {
-  injectStyles(STYLE_ID5, `
+  injectStyles(STYLE_ID6, `
     #${GHOST_ID} {
       position: fixed;
       z-index: 10004; /* below suggest (10005), above toast */
@@ -25268,7 +25964,7 @@ function injectGhostStyles() {
     }
   `);
 }
-var GHOST_ID = "canvas-slash-ghost", STYLE_ID5 = "canvas-slash-ghost-styles", _ctx3 = null;
+var GHOST_ID = "canvas-slash-ghost", STYLE_ID6 = "canvas-slash-ghost-styles", _ctx3 = null;
 var init_ghost_text = () => {};
 
 // src/slash/suggest.ts
@@ -25453,7 +26149,7 @@ function applyTextareaAriaBaseline(textarea) {
   }
 }
 function injectSuggestStyles() {
-  injectStyles(STYLE_ID6, `
+  injectStyles(STYLE_ID7, `
     #${SUGGEST_ID} {
       position: fixed;
       z-index: 10005; /* above Lumiverse modals (10001-10003) and toast (10004) */
@@ -25555,7 +26251,7 @@ function escapeHtml2(s) {
 function escapeAttr(s) {
   return escapeHtml2(s);
 }
-var SUGGEST_ID = "canvas-slash-suggest", STYLE_ID6 = "canvas-slash-suggest-styles", _currentController = null, outsideDismissListener = null, currentAnchor = null, currentEl = null;
+var SUGGEST_ID = "canvas-slash-suggest", STYLE_ID7 = "canvas-slash-suggest-styles", _currentController = null, outsideDismissListener = null, currentAnchor = null, currentEl = null;
 var init_suggest = __esm(() => {
   init_ghost_text();
   init_intent();
@@ -26655,7 +27351,7 @@ function unmountToastSurface() {
   toasts = [];
 }
 function injectToastStyles() {
-  injectStyles(STYLE_ID7, `
+  injectStyles(STYLE_ID8, `
     .canvas-slash-toast-surface {
       position: fixed;
       bottom: 16px;
@@ -26689,7 +27385,7 @@ function injectToastStyles() {
     .canvas-slash-toast--info   { border-left-color: var(--lumiverse-info, #42a5f5); }
   `);
 }
-var STYLE_ID7 = "canvas-slash-toast-styles", nextId = 0, listeners, toasts, _toastTimers, mounted = false, toastHostEl = null, toastEventHandler = null;
+var STYLE_ID8 = "canvas-slash-toast-styles", nextId = 0, listeners, toasts, _toastTimers, mounted = false, toastHostEl = null, toastEventHandler = null;
 var init_toast = __esm(() => {
   init_preact_module();
   init_hooks_module();
@@ -27025,7 +27721,7 @@ function getMainDrawerTab() {
   return document.querySelector('[class*="_drawerTab_"]:not(.sidebar-ux-drawer-tab)');
 }
 function getSecondaryDrawerTab() {
-  return getSecondaryWrapper()?.querySelector(".sidebar-ux-drawer-tab");
+  return getSecondaryWrapper2()?.querySelector(".sidebar-ux-drawer-tab");
 }
 var _dragInstalled, drawerTabDragFeature;
 var init_drawer_tab_position = __esm(() => {
@@ -27350,7 +28046,7 @@ var init_registry = __esm(() => {
       if (prev.secondSidebarEnabled === next.secondSidebarEnabled)
         return;
       if (next.secondSidebarEnabled) {
-        if (!getSecondaryWrapper()) {
+        if (!getSecondaryWrapper2()) {
           const s = getSettings();
           const layout = getDualLayoutSlot() ?? getLastLoadedLayout();
           const initialWidth = s.persistDrawerWidth ? layout?.secondary?.width : undefined;
@@ -27369,7 +28065,7 @@ var init_registry = __esm(() => {
       mountResizeHandles();
       return () => {
         getMainDrawer()?.querySelector(".sidebar-ux-resize-handle")?.remove();
-        const sec = getSecondaryWrapper()?.querySelector(".sidebar-ux-drawer");
+        const sec = getSecondaryWrapper2()?.querySelector(".sidebar-ux-drawer");
         sec?.querySelector(".sidebar-ux-resize-handle")?.remove();
       };
     },
@@ -27388,7 +28084,7 @@ var init_registry = __esm(() => {
         if (next.mirrorCompactPosition) {
           syncDrawerTabSettings();
         } else {
-          const drawerTab = getSecondaryWrapper()?.querySelector(".sidebar-ux-drawer-tab");
+          const drawerTab = getSecondaryWrapper2()?.querySelector(".sidebar-ux-drawer-tab");
           if (drawerTab)
             drawerTab.style.marginTop = "";
         }
@@ -29487,7 +30183,7 @@ function setSecondaryGhostVisibility(key, pending) {
   } catch {
     return;
   }
-  const scope = getSecondaryTabList() ?? getSecondaryWrapper();
+  const scope = getSecondaryTabList() ?? getSecondaryWrapper2();
   const btn = scope?.querySelector(`button[data-canvas-facade-key="${escaped}"]`);
   if (!btn)
     return;
@@ -29517,7 +30213,7 @@ function sweepGhostSecondaryButton(key) {
   } catch {
     return;
   }
-  const scope = getSecondaryTabList() ?? getSecondaryWrapper();
+  const scope = getSecondaryTabList() ?? getSecondaryWrapper2();
   const btn = scope?.querySelector(`button[data-canvas-facade-key="${escaped}"]`);
   const liveId = btn?.getAttribute("data-tab-id") || "";
   const wasActive = !!liveId && getActiveSecondaryTabId() === liveId;
@@ -29529,7 +30225,7 @@ function sweepGhostSecondaryButton(key) {
     } catch {}
     for (const root of roots)
       root.remove();
-    removeSecondaryTabButton(liveId);
+    removeSecondaryTabButton2(liveId);
   } else {
     btn?.remove();
   }
@@ -30358,533 +31054,8 @@ function startWeaverLane() {
   };
 }
 
-// src/host/lumiverse/implementation.ts
-init_store();
-init_host_settings();
-init_assignment();
-init_active_tab();
-init_canvas_hidden();
-init_secondary();
-init_secondary_drawer();
-init_buttons();
-init_dispatch();
-init_desktop_widths();
-init_host_navigation();
-init_drawer_observer();
-init_identity();
-init_main_mirror_drawer();
-init_secondary();
-init_live_tab_order();
-init_styles();
-init_main_persist();
-init_log();
-init_ghost_presentation();
-var DEFAULT_WIDTH = 420;
-var GHOST_FACADE_GRACE_MS = 1e4;
-var _facadeMissingSince = new Map;
-var _ghostRetryTimers = new Map;
-function clearGhostRetry(key) {
-  const timer = _ghostRetryTimers.get(key);
-  if (timer !== undefined) {
-    clearTimeout(timer);
-    _ghostRetryTimers.delete(key);
-  }
-}
-function armGhostRetry(key) {
-  clearGhostRetry(key);
-  const gen = currentLifecycleGeneration();
-  const timer = setTimeout(() => {
-    _ghostRetryTimers.delete(key);
-    if (!isLifecycleCurrent(gen))
-      return;
-    emitWorldChanged();
-  }, GHOST_FACADE_GRACE_MS + 250);
-  _ghostRetryTimers.set(key, timer);
-}
-function forgetMissingFacadeKey(key, restorePresentation = true) {
-  _facadeMissingSince.delete(key);
-  clearGhostRetry(key);
-  if (restorePresentation)
-    setGhostPresentationPending(key, false);
-}
-var _worldNotifies = new Set;
-function emitWorldChanged() {
-  for (const notify of Array.from(_worldNotifies))
-    notify();
-}
-function isPhoneViewport() {
-  try {
-    return typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(max-width: 600px)").matches;
-  } catch {
-    return false;
-  }
-}
-function readSecondaryWidth2() {
-  if (typeof document === "undefined")
-    return DEFAULT_WIDTH;
-  return parseFloat(document.documentElement.style.getPropertyValue(SECONDARY_WIDTH_VAR)) || DEFAULT_WIDTH;
-}
-function classifyTab(tabId, drawerExtensionId) {
-  const bridge = getHostBridge();
-  if (bridge?.ui?.getBuiltInTabRoot) {
-    try {
-      if (bridge.ui.getBuiltInTabRoot(tabId))
-        return "builtin";
-    } catch {}
-  }
-  return !drawerExtensionId || drawerExtensionId === "unknown" ? "builtin" : "extension";
-}
-function tabKeyFromDrawerTab(t) {
-  if (classifyTab(t.id, t.extensionId) === "builtin")
-    return builtinKey(t.id);
-  return extensionKey(t.extensionId || "unknown", t.title);
-}
-function liveDrawerTabs() {
-  return drawerObserver.getAllTabs().map((tab) => ({
-    id: tab.tabId,
-    extensionId: tab.extensionId === "unknown" ? "" : tab.extensionId,
-    title: tab.title,
-    root: tab.button,
-    titles: tab.titles,
-    key: tab.key ?? tabKeyFromDrawerTab({ id: tab.tabId, extensionId: tab.extensionId, title: tab.title })
-  }));
-}
-function resolveTabKey(key) {
-  return liveIdForKey(key, liveDrawerTabs());
-}
-function entryLocationFor(tab, assignments) {
-  const direct = assignments.get(tab.key ?? tabKeyFromDrawerTab(tab));
-  if (direct)
-    return direct;
-  for (const [facadeKey, side] of assignments) {
-    const builtin = parseBuiltinKey(facadeKey);
-    if (builtin && builtin === tab.title)
-      return side;
-    const ext = parseExtensionKey(facadeKey);
-    if (ext && ext.tabName === tab.title)
-      return side;
-  }
-  return "primary";
-}
-function buildHostEntry(tab) {
-  const assignments = getTabAssignments();
-  const location2 = entryLocationFor(tab, assignments);
-  const key = tab.key;
-  const canvasHidden = new Set(getCanvasHiddenTabIds());
-  const hostHidden = !isMainMirrorActive() ? getHostDrawerSettings()?.hiddenTabIds ? new Set(getHostDrawerSettings().hiddenTabIds) : new Set : new Set;
-  const isHidden = canvasHidden.has(tab.id) || hostHidden.has(tab.id);
-  const primaryActive = resolvePrimaryActiveTabId();
-  const secondaryActive = getActiveSecondaryTabId();
-  return {
-    key,
-    liveId: tab.id,
-    isBuiltin: !tab.extensionId,
-    location: location2,
-    isHidden,
-    isActiveInPrimary: primaryActive === tab.id,
-    isActiveInSecondary: secondaryActive === tab.id,
-    hasContentRoot: tab.root != null
-  };
-}
-function buildEntryFromAssignment(tabKey) {
-  const assignments = getTabAssignments();
-  const location2 = assignments.get(tabKey) === "secondary" ? "secondary" : "primary";
-  const liveId = resolveTabKey(tabKey);
-  const canvasHidden = new Set(getCanvasHiddenTabIds());
-  const isHidden = liveId !== null && canvasHidden.has(liveId);
-  const primaryActive = resolvePrimaryActiveTabId();
-  const secondaryActive = getActiveSecondaryTabId();
-  return {
-    key: tabKey,
-    liveId: "",
-    isBuiltin: false,
-    location: location2,
-    isHidden,
-    isActiveInPrimary: liveId !== null && primaryActive === liveId,
-    isActiveInSecondary: liveId !== null && secondaryActive === liveId,
-    hasContentRoot: false
-  };
-}
-function mainShellOwnsPrimarySurface() {
-  try {
-    return typeof document !== "undefined" && document.documentElement.classList.contains(CANVAS_MAIN_ACTIVE_CLASS) && !isMainDrawerRestorePending();
-  } catch {
-    return false;
-  }
-}
-
-class LumiverseHost {
-  _dispose = null;
-  shutdown() {
-    this._dispose?.();
-    this._dispose = null;
-    for (const key of Array.from(_ghostRetryTimers.keys()))
-      clearGhostRetry(key);
-    _facadeMissingSince.clear();
-    clearGhostPresentationPending();
-  }
-  observe() {
-    findStoreData(true);
-    const liveTabs = liveDrawerTabs();
-    const seen = new Set;
-    const entries = [];
-    for (const t of liveTabs) {
-      const key = t.key;
-      seen.add(key);
-      forgetMissingFacadeKey(key);
-      entries.push(buildHostEntry(t));
-    }
-    const liveByTitle = new Map;
-    for (const t of liveTabs) {
-      if (!liveByTitle.has(t.title))
-        liveByTitle.set(t.title, t.key);
-    }
-    const assignments = getTabAssignments();
-    for (const [tabKey] of assignments) {
-      if (seen.has(tabKey))
-        continue;
-      const title = parseBuiltinKey(tabKey) ?? parseExtensionKey(tabKey)?.tabName;
-      if (title && liveByTitle.has(title))
-        continue;
-      if (isExtensionKey(tabKey)) {
-        const nowMs = Date.now();
-        let missingSince = _facadeMissingSince.get(tabKey);
-        if (missingSince === undefined) {
-          missingSince = nowMs;
-          _facadeMissingSince.set(tabKey, missingSince);
-          armGhostRetry(tabKey);
-          setGhostPresentationPending(tabKey, true);
-        }
-        if (nowMs - missingSince >= GHOST_FACADE_GRACE_MS && !getModel()?.organization) {
-          dlog("[host] observe: extension key absent past ghost grace — dropping from observed world", {
-            key: tabKey,
-            missingForMs: nowMs - missingSince
-          });
-          forgetMissingFacadeKey(tabKey, false);
-          continue;
-        }
-      }
-      entries.push(buildEntryFromAssignment(tabKey));
-      seen.add(tabKey);
-    }
-    for (const key of Array.from(_facadeMissingSince.keys())) {
-      if (!assignments.has(key))
-        forgetMissingFacadeKey(key);
-    }
-    const secondaryIds = readVisibleTabIdsFromList(getSecondaryTabList());
-    if (secondaryIds.length > 0) {
-      const primaryEntries = entries.filter((e) => e.location !== "secondary");
-      const secondaryEntries = entries.filter((e) => e.location === "secondary");
-      const byLiveId = new Map(secondaryEntries.map((e) => [e.liveId, e]));
-      const ordered = [];
-      const placed = new Set;
-      for (const id of secondaryIds) {
-        const entry = byLiveId.get(id);
-        if (entry && !placed.has(id)) {
-          ordered.push(entry);
-          placed.add(id);
-        }
-      }
-      for (const e of secondaryEntries) {
-        if (!placed.has(e.liveId))
-          ordered.push(e);
-      }
-      entries.length = 0;
-      entries.push(...primaryEntries, ...ordered);
-    }
-    const drawerSide = getMainDrawerSide() === "left" ? "left" : "right";
-    let shellOwnsPrimary = false;
-    let shellPrimaryOpen = false;
-    let shellPrimaryWidth = 0;
-    if (mainShellOwnsPrimarySurface()) {
-      shellOwnsPrimary = true;
-      try {
-        shellPrimaryOpen = document.documentElement.classList.contains(CANVAS_MAIN_OPEN_CLASS);
-        const w = parseFloat(document.documentElement.style.getPropertyValue(MAIN_MIRROR_WIDTH_VAR));
-        shellPrimaryWidth = isFinite(w) && w > 0 ? w : 0;
-      } catch {}
-    }
-    const primaryOpen = shellOwnsPrimary ? shellPrimaryOpen : isMainDrawerOpen();
-    let primaryWidth = shellOwnsPrimary ? shellPrimaryWidth || getMainDrawerWidth() || DEFAULT_WIDTH : getMainDrawerWidth() || DEFAULT_WIDTH;
-    const secondaryOpen = isSecondarySidebarOpen();
-    let secondaryWidth = readSecondaryWidth2();
-    const owned = getModel();
-    if (owned) {
-      const phone = isPhoneViewport();
-      if (phone || isPhoneWidthActive("primary"))
-        primaryWidth = owned.drawers.primary.width;
-      if (phone || isPhoneWidthActive("secondary"))
-        secondaryWidth = owned.drawers.secondary.width;
-    }
-    return {
-      tabs: getModel()?.organization ? entries.sort((a, b) => {
-        const model = getModel();
-        const order = [...model.primary, ...model.secondary];
-        const rank = (entry) => {
-          const index = order.indexOf(entry.key);
-          return index < 0 ? order.length : index;
-        };
-        return rank(a) - rank(b);
-      }) : entries,
-      inventory: drawerObserver.getSnapshot(),
-      drawerSide,
-      primaryOpen,
-      primaryWidth,
-      secondaryOpen,
-      secondaryWidth
-    };
-  }
-  resolve(key) {
-    return resolveTabKey(key);
-  }
-  findKey(id) {
-    const tabs = liveDrawerTabs();
-    if (isBuiltinKey(id) || isExtensionKey(id)) {
-      const live = liveIdForKey(id, tabs);
-      if (live !== null) {
-        const key = keyForLiveId(live, tabs);
-        if (key !== null)
-          return key;
-      }
-      return null;
-    }
-    return keyForLiveId(id, tabs);
-  }
-  async placeTab(id, to) {
-    try {
-      const assignments = getTabAssignments();
-      const key = this.findKey(id) ?? id;
-      const current = assignments.get(key) ?? "primary";
-      if (current === to)
-        return { placed: true };
-      ensureSecondaryShellMounted({ initialOpen: false });
-      if (to === "secondary") {
-        await assignToSecondary(id);
-        return { placed: true };
-      } else {
-        await unassignFromSecondary(id);
-        return { placed: true };
-      }
-    } catch (e) {
-      return { placed: false, reason: String(e) };
-    }
-  }
-  async setOrder(side, ids) {
-    try {
-      dlog("[host] setOrder:start", { side, ids });
-      if (getModel()?.organization)
-        return "ok";
-      if (side === "secondary") {
-        if (!secondaryTabButtonsReady(ids)) {
-          dlog("[host] setOrder:secondary-not-ready", { ids });
-          return "degraded";
-        }
-        reorderSecondaryTabButtons(ids);
-        return "ok";
-      }
-      reorderHostMainTabButtons(ids);
-      dlog("[host] setOrder:dom-reordered", { side, ids });
-      return "ok";
-    } catch {
-      return "failed";
-    }
-  }
-  async setHidden(_side, ids) {
-    try {
-      const armedGeneration = currentLifecycleGeneration();
-      const assignments = getTabAssignments();
-      const sideIds = new Set;
-      for (const tab of liveDrawerTabs()) {
-        const assignedSide = assignments.get(tab.key);
-        if (assignedSide === "secondary" === (_side === "secondary")) {
-          sideIds.add(tab.id);
-        }
-      }
-      for (const [key, assignedSide] of assignments) {
-        if (assignedSide === "secondary" === (_side === "secondary"))
-          sideIds.add(key);
-      }
-      const canvasOtherSide = getCanvasHiddenTabIds().filter((id) => !sideIds.has(id));
-      const closedOnlyLiveIds = new Set;
-      try {
-        await Promise.resolve().then(() => init_dispatch());
-        const model = getModel();
-        if (model && model.closed.length > 0) {
-          const hiddenKeys = new Set(model.hidden);
-          for (const key of model.closed) {
-            if (hiddenKeys.has(key))
-              continue;
-            const liveId = resolveTabKey(key);
-            if (liveId)
-              closedOnlyLiveIds.add(liveId);
-          }
-        }
-      } catch {}
-      if (!isLifecycleCurrent(armedGeneration)) {
-        dlog("[host] setHidden: dropped post-teardown continuation");
-        return "degraded";
-      }
-      setCanvasHiddenTabIds([
-        ...canvasOtherSide,
-        ...ids.filter((id) => !closedOnlyLiveIds.has(id))
-      ]);
-      const effective = new Set([
-        ...canvasOtherSide,
-        ...ids,
-        ...closedOnlyLiveIds
-      ]);
-      applyHiddenTabIdsToMirror(effective);
-      applyHiddenTabIdsToSecondary(effective);
-      applyHiddenTabIdsToHostMain(effective);
-      return "ok";
-    } catch {
-      return "failed";
-    }
-  }
-  async activate(side, id) {
-    try {
-      if (side === "secondary") {
-        showSecondaryTab(id, { silent: true });
-        return "ok";
-      }
-      const tabs = liveDrawerTabs();
-      const tab = tabs.find((t) => t.id === id);
-      if (!tab)
-        return "degraded";
-      const hostBtn = findMainTabButton(id);
-      if (!hostBtn) {
-        dlog("[host] activate: findMainTabButton returned null", { side, id });
-        return "degraded";
-      }
-      try {
-        if (!navigateHostTab(id))
-          return "degraded";
-      } catch {}
-      return "ok";
-    } catch {
-      return "failed";
-    }
-  }
-  async setDrawer(side, s) {
-    try {
-      if (side === "secondary") {
-        if (s.open) {
-          openSecondarySidebar();
-        } else {
-          closeSecondarySidebar();
-        }
-        if (s.width > 0 && typeof document !== "undefined") {
-          document.documentElement.style.setProperty(SECONDARY_WIDTH_VAR, `${s.width}px`);
-        }
-        return "ok";
-      }
-      if (mainShellOwnsPrimarySurface()) {
-        dlog("[host] setDrawer: shell owns primary — stale echo suppressed", {
-          open: s.open,
-          width: s.width
-        });
-        return "ok";
-      }
-      const current = getHostDrawerSettings();
-      if (current) {
-        const patch = {};
-        if (s.width > 0) {
-          patch.width = s.width;
-        }
-        patchHostDrawerSettings({ ...current, ...patch });
-      }
-      const { applyMainMirrorDrawer } = await Promise.resolve().then(() => (init_main_mirror_drawer(), {}));
-      if (s.open) {
-        openCanvasMainDrawer();
-      } else {
-        closeCanvasMainDrawer();
-      }
-      if (s.width > 0) {
-        if (typeof document !== "undefined") {
-          document.documentElement.style.setProperty(MAIN_MIRROR_WIDTH_VAR, `${s.width}px`);
-        }
-      }
-      return "ok";
-    } catch {
-      return "failed";
-    }
-  }
-  async setSide(side) {
-    try {
-      const ds = await Promise.resolve().then(() => (init_drawer_sync(), {}));
-      const res = await applyCanvasSideChange(side);
-      dlog("[host] setSide", { side, result: res.writeOk ? "ok" : "degraded" });
-      return res.writeOk ? "ok" : "degraded";
-    } catch {
-      return "failed";
-    }
-  }
-  onWorldChanged(cb) {
-    let disposed = false;
-    let scheduled = false;
-    const notify = () => {
-      if (disposed || scheduled)
-        return;
-      scheduled = true;
-      queueMicrotask(() => {
-        scheduled = false;
-        if (!disposed)
-          cb();
-      });
-    };
-    _worldNotifies.add(notify);
-    const unreg1 = drawerObserver.onTabRegistered(notify);
-    const unreg2 = drawerObserver.onTabUnregistered(notify);
-    let sidebarObserver = null;
-    const sidebar = getMainSidebar();
-    if (sidebar) {
-      sidebarObserver = new MutationObserver(notify);
-      sidebarObserver.observe(sidebar, { childList: true, subtree: true });
-    }
-    let bodyObserver = null;
-    if (!sidebar && typeof document !== "undefined" && document.body) {
-      bodyObserver = new MutationObserver(() => {
-        const readySidebar = getMainSidebar();
-        if (!readySidebar || sidebarObserver || disposed)
-          return;
-        drawerObserver.start();
-        sidebarObserver = new MutationObserver(notify);
-        sidebarObserver.observe(readySidebar, { childList: true, subtree: true });
-        bodyObserver?.disconnect();
-        bodyObserver = null;
-        notify();
-      });
-      bodyObserver.observe(document.body, { childList: true, subtree: true });
-    }
-    let mirrorObserver = null;
-    const mirror = getMainMirrorDrawer();
-    if (mirror) {
-      mirrorObserver = new MutationObserver(notify);
-      mirrorObserver.observe(mirror, {
-        attributes: true,
-        attributeFilter: ["class"],
-        subtree: true
-      });
-    }
-    const tabs = liveDrawerTabs();
-    if (tabs.length > 0) {
-      notify();
-    }
-    const dispose = () => {
-      disposed = true;
-      _worldNotifies.delete(notify);
-      unreg1();
-      unreg2();
-      sidebarObserver?.disconnect();
-      bodyObserver?.disconnect();
-      mirrorObserver?.disconnect();
-    };
-    this._dispose = dispose;
-    return dispose;
-  }
-}
-
 // src/setup.ts
+init_implementation();
 init_dispatch();
 init_hidden_tabs();
 function setup(ctx) {

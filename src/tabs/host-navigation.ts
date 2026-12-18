@@ -89,7 +89,24 @@ export function observeExplicitHostNavigation(): () => void {
         if (model.folderBrowser?.[side]) void dispatch({ t: 'activate', key, side })
       }
     }
-    return original.apply(this, args)
+    const result = original.apply(this, args)
+    // Quick Toolbar / extension opening a drawer tab: show it in Canvas.
+    if (!internalNavigation && !synthetic && isLifecycleCurrent(generation)) {
+      const tab = args[0]
+      void import('../sidebar/host-drawer-sync').then(m => { if (isLifecycleCurrent(generation)) return m.routeExplicitOpen(tab) }).catch(() => {})
+    }
+    return result
+  }
+  const originalClose = api.getState?.()?.closeDrawer
+  const wrappedClose = function (this: unknown, ...args: unknown[]) {
+    const ev = typeof window !== 'undefined' ? (window as { event?: Event }).event : undefined
+    const synthetic = !!ev && ev.isTrusted === false
+    const result = typeof originalClose === 'function' ? originalClose.apply(this, args) : undefined
+    // Quick Toolbar toggle / extension closing the drawer: close Canvas's.
+    if (!internalNavigation && !synthetic && isLifecycleCurrent(generation)) {
+      void import('../sidebar/host-drawer-sync').then(m => { if (isLifecycleCurrent(generation)) return m.routeExplicitClose() }).catch(() => {})
+    }
+    return result
   }
   const originalModal = api.getState?.()?.openModal
   const wrappedModal = function (this: unknown, ...args: unknown[]) {
@@ -99,9 +116,14 @@ export function observeExplicitHostNavigation(): () => void {
     }
     if (typeof originalModal === 'function') return originalModal.apply(this, args)
   }
-  api.setState({ openDrawer: wrapped, ...(typeof originalModal === 'function' ? { openModal: wrappedModal } : {}) })
+  api.setState({
+    openDrawer: wrapped,
+    ...(typeof originalClose === 'function' ? { closeDrawer: wrappedClose } : {}),
+    ...(typeof originalModal === 'function' ? { openModal: wrappedModal } : {}),
+  })
   return () => {
     if (api.getState?.()?.openDrawer === wrapped) api.setState?.({ openDrawer: original })
+    if (api.getState?.()?.closeDrawer === wrappedClose) api.setState?.({ closeDrawer: originalClose })
     if (api.getState?.()?.openModal === wrappedModal) api.setState?.({ openModal: originalModal })
   }
 }

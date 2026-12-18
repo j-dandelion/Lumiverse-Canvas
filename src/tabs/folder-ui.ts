@@ -12,6 +12,7 @@ import { isMobileViewport } from '../sidebar/mobile-exclusion'
 import { isGhostPresentationPending } from './ghost-presentation'
 import { folderIconSvg } from './folder-icons'
 import { observeExplicitHostNavigation } from './host-navigation'
+import { startHostDrawerSync } from '../sidebar/host-drawer-sync'
 import { installOrganizationDrag, isOrganizationDragActive } from './organization-drag'
 import { currentLifecycleGeneration, isLifecycleCurrent } from '../lifecycle/instance'
 import { commandDrawerOpen } from '../os/drawer-command'
@@ -304,12 +305,13 @@ export function mountFolders(): () => void {
   observed = new WeakSet<Element>()
   const schedule = () => { if (isOrganizationDragActive() || scheduled) return; scheduled = true; queueMicrotask(() => { scheduled = false; if (!isOrganizationDragActive() && isLifecycleCurrent(generation)) { const model = getModel(); if (model && !model.organization) void dispatch({ t: 'setOrganization', organization: organizationFor(model) }); else renderFolders() } }) }
   const stopNavigation = observeExplicitHostNavigation()
+  const stopHostDrawerSync = startHostDrawerSync()
   const stopDrag = installOrganizationDrag()
   stop?.(); stop = onModelChanged(schedule)
   observer = new MutationObserver(schedule)
   const watch = () => { for (const list of [getMainMirrorTabList(), getSecondaryTabList()]) if (list && !observed.has(list)) { observed.add(list); observer?.observe(list, { childList: true, subtree: true }) }; schedule() }
   document.addEventListener(DRAWER_SHELL_CREATED_EVENT, watch); watch()
-  return () => { stopNavigation(); stopDrag(); stop?.(); stop = null; observer?.disconnect(); observer = null; document.removeEventListener(DRAWER_SHELL_CREATED_EVENT, watch); document.getElementById('canvas-folder-styles')?.remove(); for (const el of document.querySelectorAll('[data-canvas-folder-member],[data-canvas-folder-browser]')) { el.removeAttribute('data-canvas-folder-member'); el.removeAttribute('data-canvas-folder-browser') }; document.querySelectorAll('.canvas-folder-browser,[data-canvas-organization]').forEach(el => el.remove()) }
+  return () => { stopNavigation(); stopHostDrawerSync(); stopDrag(); stop?.(); stop = null; observer?.disconnect(); observer = null; document.removeEventListener(DRAWER_SHELL_CREATED_EVENT, watch); document.getElementById('canvas-folder-styles')?.remove(); for (const el of document.querySelectorAll('[data-canvas-folder-member],[data-canvas-folder-browser]')) { el.removeAttribute('data-canvas-folder-member'); el.removeAttribute('data-canvas-folder-browser') }; document.querySelectorAll('.canvas-folder-browser,[data-canvas-organization]').forEach(el => el.remove()) }
 }
 
 function wireLongPress(node: HTMLElement): void {
