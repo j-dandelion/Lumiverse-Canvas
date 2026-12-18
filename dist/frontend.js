@@ -19155,6 +19155,16 @@ function injectHostHideStyles() {
       transform: none !important;
       transition: none !important;
     }
+    /* The host drawer itself. Lumiverse (since 4d6100a, 2026-12-15) sets
+     * visibility:visible on an open host drawer, which overrides the hidden
+     * wrapper, and .drawer has pointer-events:auto. Left alone, the open
+     * (invisible) host drawer sits above the chat and Canvas shells and
+     * swallows every click in its area. Hide it and everything in it. */
+    html.${CANVAS_MAIN_ACTIVE_CLASS} [class*="_wrapper_"]:has([data-spindle-mount="sidebar"]) > [class*="_drawer_"],
+    html.${CANVAS_MAIN_ACTIVE_CLASS} [class*="_wrapper_"]:has([data-spindle-mount="sidebar"]) > [class*="_drawer_"] * {
+      visibility: hidden !important;
+      pointer-events: none !important;
+    }
     html.${CANVAS_MAIN_ACTIVE_CLASS} [class*="_wrapper_"]:has([data-spindle-mount="sidebar"]) [class*="drawerTab"] {
       visibility: hidden !important;
       opacity: 0 !important;
