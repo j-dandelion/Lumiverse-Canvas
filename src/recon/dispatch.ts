@@ -1049,6 +1049,15 @@ export async function captureMainMirrorMoveChrome(
 export async function applyMainMirrorMoveChrome(
   chrome: MainMirrorMoveChrome,
   liveId: LiveTabId,
+  opts?: {
+    /**
+     * Move INTO the main drawer that made the moved tab the main active
+     * (organization commits carry an active tab to its destination). The
+     * host was never told, so its panel keeps the old tab's content under
+     * the new title — navigate to the moved tab instead of skipping it.
+     */
+    allowMovedActive?: boolean
+  },
 ): Promise<void> {
   void chrome
   const model = _model
@@ -1057,7 +1066,7 @@ export async function applyMainMirrorMoveChrome(
   const key = model.active.primary
   if (!key) return
   const id = host.resolve(key)
-  if (!id || id === liveId) return
+  if (!id || (id === liveId && !opts?.allowMovedActive)) return
 
   // Scope lookup to the MAIN sidebar: a global data-tab-id query can match
   // the Canvas secondary button and activate the tab in the wrong drawer.

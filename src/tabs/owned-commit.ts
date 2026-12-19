@@ -489,6 +489,17 @@ export async function commitDraftToOwnedModel(
               secondaryChrome.get(move.key) ?? { neighborBtn: null },
               liveId,
             )
+            // The activate intents above carried this tab's active state into
+            // the main drawer, but nothing navigated the host: the main panel
+            // kept the previous tab's content under the moved tab's title
+            // (2026-12-19, drag from the second drawer to the main strip).
+            if (next?.active.primary === move.key) {
+              await applyMainMirrorMoveChrome(
+                { neighborBtn: null, reassertId: null },
+                liveId,
+                { allowMovedActive: true },
+              )
+            }
           }
         } catch (err) {
           dwarn('[owned-commit] chrome handoff failed for', move.key, String(err))
