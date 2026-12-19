@@ -1303,7 +1303,18 @@ export async function unassignFromSecondary(tabId: string): Promise<void> {
       dwarn(`[SecondaryDrawer] unassignExtensionTab: requestHostTabToMain failed for ${resolvedShowId}:`, err)
     }
 
-    if (!hostResetOk) {
+    // A "successful" reset can be a no-op: the host only lets an extension
+    // move its own tabs, and Canvas placed this root by DOM reparent, so the
+    // host never had it in a container — the location already reads
+    // main-drawer and nothing takes the root out. Left in place with its
+    // Canvas attrs cleared, the CSS stops hiding it and it renders under the
+    // next secondary tab (2026-12-19, LumiBooks dragged to main). Detach
+    // whenever the root is still in the secondary content.
+    const stillInSecondary =
+      !!_secondaryContentForUnassign &&
+      typeof _secondaryContentForUnassign.contains === 'function' &&
+      _secondaryContentForUnassign.contains(_movedRoot)
+    if (!hostResetOk || stillInSecondary) {
       // Fallback: detach the root so the host re-attaches it on activation.
       if (_movedRoot.parentElement) {
         try {
